@@ -1,0 +1,35 @@
+{
+  "category_defaults": {
+    "CoreCurrency": 100,
+    "AbyssalBones": 350,
+    "VaalCurrency": 300,
+    "Verisium": 200,
+    "UncutGems": 150,
+    "LineageSupportGems": 600,
+    "Essences": 120,
+    "Catalysts": 100,
+    "DeliriumLiquids": 180,
+    "Omens": 500,
+    "RunesAndSoulCores": 200,
+    "PinnacleAndFragments": 400,
+    "Tablets": 250,
+    "Uncategorized": 200
+  },
+  "item_overrides": {
+    "Metadata/Items/Currency/CurrencyModValues": 800,
+    "Metadata/Items/Currency/CurrencyAddModToRare": 50,
+    "Metadata/Items/Currency/CurrencyAddModToRare2": 200,
+    "Metadata/Items/Currency/CurrencyAddModToRare3": 450,
+    "Metadata/Items/Currency/CurrencyRerollRare": 120,
+    "Metadata/Items/Currency/CurrencyRerollRare2": 250,
+    "Metadata/Items/Currency/CurrencyRerollRare3": 500,
+    "Metadata/Items/Currency/CurrencyRemoveMod": 400,
+    "Metadata/Items/Currency/CurrencyUpgradeMagicToRare": 40,
+    "Metadata/Items/Currency/CurrencyCorrupt": 60,
+    "Metadata/Items/Currency/CurrencyUpgradeToRare": 40,
+    "Metadata/Items/Currency/CurrencyDuplicate": 5000,
+    "Metadata/Items/Currency/CurrencyHinekorasLock": 2500,
+    "Metadata/Items/Currency/CurrencyFractureRare": 600,
+    "Metadata/Items/Currency/CurrencyGemQuality": 120
+  }
+}

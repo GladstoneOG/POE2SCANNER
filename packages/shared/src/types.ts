@@ -1,0 +1,503 @@
+// ============================================================================
+// GGG Public Currency Exchange API Payload (verified against live endpoint)
+// GET https://web.poecdn.com/api/currency-exchange/poe2/{unix_timestamp}
+// ============================================================================
+
+export interface GggMarketEntry {
+  league: string;
+  market_id: string;
+  market_pair: [string, string];
+  volume_traded: Record<string, number>;
+  lowest_stock: Record<string, number>;
+  highest_stock: Record<string, number>;
+  lowest_ratio: Record<string, number>;
+  highest_ratio: Record<string, number>;
+}
+
+export interface GggExchangeResponse {
+  next_change_id: number;
+  markets: GggMarketEntry[];
+}
+
+// ============================================================================
+// Item Taxonomy & Metadata
+// ============================================================================
+
+export type ItemCategory =
+  | 'CoreCurrency'
+  | 'AbyssalBones'
+  | 'VaalCurrency'
+  | 'Verisium'
+  | 'UncutGems'
+  | 'LineageSupportGems'
+  | 'Essences'
+  | 'Catalysts'
+  | 'DeliriumLiquids'
+  | 'Omens'
+  | 'RunesAndSoulCores'
+  | 'PinnacleAndFragments'
+  | 'Tablets'
+  | 'Uncategorized';
+
+export const ALL_ITEM_CATEGORIES: ItemCategory[] = [
+  'CoreCurrency',
+  'AbyssalBones',
+  'VaalCurrency',
+  'Verisium',
+  'UncutGems',
+  'LineageSupportGems',
+  'Essences',
+  'Catalysts',
+  'DeliriumLiquids',
+  'Omens',
+  'RunesAndSoulCores',
+  'PinnacleAndFragments',
+  'Tablets',
+  'Uncategorized',
+];
+
+export const ITEM_CATEGORY_LABELS: Record<ItemCategory, string> = {
+  CoreCurrency: 'Core & Crafting Currencies',
+  AbyssalBones: 'Abyssal Bones',
+  VaalCurrency: 'Vaal / Incursion Orbs',
+  Verisium: 'Verisium Metals & Alloys',
+  UncutGems: 'Uncut Gems',
+  LineageSupportGems: 'Lineage Support Gems',
+  Essences: 'Essences',
+  Catalysts: 'Catalysts',
+  DeliriumLiquids: 'Delirium Liquids',
+  Omens: 'Omens',
+  RunesAndSoulCores: 'Runes & Soul Cores',
+  PinnacleAndFragments: 'Pinnacle Fragments & Keys',
+  Tablets: 'Tablets',
+  Uncategorized: 'Uncategorized',
+};
+
+export type LeagueStatus = 'active' | 'past' | 'private';
+
+export interface LeagueInfo {
+  name: string;
+  status: LeagueStatus;
+  is_hardcore: boolean;
+  market_count: number;
+  latest_hour_ts: number | null;
+}
+
+export interface ItemMetadata {
+  id: string;
+  name: string;
+  shortName: string;
+  category: ItemCategory;
+  isDefaultBridge: boolean;
+  iconSlug?: string;
+}
+
+// Well-known PoE 2 core currency IDs (verified from live GGG API)
+export const ITEM_IDS = {
+  DIVINE: 'Metadata/Items/Currency/CurrencyModValues',
+  EXALTED: 'Metadata/Items/Currency/CurrencyAddModToRare',
+  GREATER_EXALTED: 'Metadata/Items/Currency/CurrencyAddModToRare2',
+  PERFECT_EXALTED: 'Metadata/Items/Currency/CurrencyAddModToRare3',
+  CHAOS: 'Metadata/Items/Currency/CurrencyRerollRare',
+  GREATER_CHAOS: 'Metadata/Items/Currency/CurrencyRerollRare2',
+  PERFECT_CHAOS: 'Metadata/Items/Currency/CurrencyRerollRare3',
+  ANNUL: 'Metadata/Items/Currency/CurrencyRemoveMod',
+  REGAL: 'Metadata/Items/Currency/CurrencyUpgradeMagicToRare',
+  VAAL: 'Metadata/Items/Currency/CurrencyCorrupt',
+  ALCHEMY: 'Metadata/Items/Currency/CurrencyUpgradeToRare',
+  MIRROR: 'Metadata/Items/Currency/CurrencyDuplicate',
+  CHANCE: 'Metadata/Items/Currency/CurrencyUpgradeRandomly',
+  FRACTURING: 'Metadata/Items/Currency/CurrencyFractureRare',
+  HINEKORAS_LOCK: 'Metadata/Items/Currency/CurrencyHinekorasLock',
+  GCP: 'Metadata/Items/Currency/CurrencyGemQuality',
+} as const;
+
+export const DEFAULT_BRIDGE_CURRENCIES: string[] = [
+  ITEM_IDS.DIVINE,
+  ITEM_IDS.CHAOS,
+  ITEM_IDS.EXALTED,
+  ITEM_IDS.ANNUL,
+  ITEM_IDS.GREATER_EXALTED,
+  ITEM_IDS.PERFECT_EXALTED,
+];
+
+// ============================================================================
+// Historical Market Snapshots & Trends
+// ============================================================================
+
+export interface HourlySnapshotRow {
+  hour_ts: number;
+  league: string;
+  item_a: string;
+  item_b: string;
+  volume_a: number;
+  volume_b: number;
+  lowest_stock_a: number;
+  lowest_stock_b: number;
+  highest_stock_a: number;
+  highest_stock_b: number;
+  lowest_ratio_a: number;
+  lowest_ratio_b: number;
+  highest_ratio_a: number;
+  highest_ratio_b: number;
+}
+
+export interface HistoryPoint {
+  hour_ts: number;
+  /** want / have VWAP ratio */
+  vwap_ratio: number;
+  /** minimum want / have ratio seen during the hour */
+  min_ratio: number;
+  /** maximum want / have ratio seen during the hour */
+  max_ratio: number;
+  /** volume of `have` traded */
+  volume_have: number;
+  /** volume of `want` traded */
+  volume_want: number;
+  /** approximate Divine-equivalent volume for this pair */
+  volume_div: number;
+  /** spread percentage ((max - min) / vwap * 100) */
+  spread_pct: number;
+}
+
+export type MomentumLabel = 'UP' | 'FLAT' | 'DOWN' | 'CRASHING';
+export type VolumeMomentumLabel = 'SURGING' | 'STEADY' | 'DRYING_UP';
+
+export interface LegTrend {
+  change_6h_pct: number | null;
+  change_24h_pct: number | null;
+  change_7d_pct: number | null;
+  momentum: MomentumLabel;
+  falling_knife: boolean;
+  spike_zscore: number | null;
+  spike_risk: boolean;
+  volume_3h_avg: number;
+  volume_24h_avg: number;
+  volume_momentum: VolumeMomentumLabel;
+  sparkline_24h: number[];
+}
+
+// ============================================================================
+// Crowdsourced Live Order Books (OCR Companion)
+// ============================================================================
+
+export interface OrderBookTier {
+  /** Units of `have_id` spent */
+  ratio_left: number;
+  /** Units of `want_id` received */
+  ratio_right: number;
+  /** Available stock of `want_id` listed at this tier */
+  stock_available: number;
+}
+
+export interface LiveOrderBook {
+  league: string;
+  have_id: string;
+  want_id: string;
+  tiers: OrderBookTier[];
+  /** Best want / have ratio from visible tiers */
+  best_ratio: number;
+  /** Total visible stock of want_id across tiers */
+  total_visible_stock: number;
+  /** Unix timestamp (seconds) when OCR screenshot was captured */
+  captured_at: number;
+  /** Friendly client name from authenticated clients table */
+  submitted_by: string;
+  /** Whether quarantined by outlier validator */
+  quarantined: boolean;
+  quarantine_reason?: string | null;
+}
+
+export interface LiveBookPushPayload {
+  league: string;
+  have_id: string;
+  want_id: string;
+  tiers: OrderBookTier[];
+  captured_at?: number;
+}
+
+export interface WalkTheBookResult {
+  /** Weighted average want / have ratio if sweeping visible tiers for target input */
+  instant_sweep_ratio: number;
+  /** Exact want received for the requested input_have */
+  want_received: number;
+  /** Exact have spent (may be < input_have if book is thinner than budget) */
+  have_spent: number;
+  /** Percentage (0..100) of requested input_have fillable immediately */
+  sweep_fillable_pct: number;
+  /** Number of visible tiers touched during sweep */
+  tiers_consumed: number;
+  /** Recommended undercut/limit ratio (want / have) beating the top competitive wall */
+  recommended_undercut_ratio: number;
+  /** Expected % edge gained by resting at undercut vs instant sweep */
+  undercut_edge_pct: number;
+  /** Wall detection warning, if any */
+  wall_warning: string | null;
+  /** Index of detected wall tier (0-based), or null */
+  wall_tier_index: number | null;
+}
+
+export interface LiveBookValidationResult {
+  valid: boolean;
+  deviation_ratio: number | null;
+  reason: string | null;
+}
+
+// ============================================================================
+// Solver Output & Opportunities
+// ============================================================================
+
+export type PricingMode = 'VWAP' | 'LIMIT';
+export type OpportunityKind = 'CYCLE' | 'SPREAD' | 'CROSS_BASE';
+
+export interface OpportunityLeg {
+  have_id: string;
+  want_id: string;
+  have_name: string;
+  want_name: string;
+  have_category: ItemCategory;
+  want_category: ItemCategory;
+  /** Effective want / have ratio used for this leg */
+  effective_ratio: number;
+  /** Underlying hourly VWAP ratio (want / have) */
+  hourly_vwap_ratio: number;
+  /** Hourly min/max ratio bounds (want / have) */
+  hourly_min_ratio: number;
+  hourly_max_ratio: number;
+  /** Hourly volume of this pair in Divine equivalents */
+  hourly_volume_div: number;
+  /** Pricing source used for this leg */
+  source: 'LIVE' | 'HOURLY';
+  pricing_mode: PricingMode;
+  /** Live order book metadata when source === 'LIVE' */
+  live_book?: {
+    submitted_by: string;
+    captured_at: number;
+    age_seconds: number;
+    ttl_seconds: number;
+    remaining_seconds: number;
+    tiers: OrderBookTier[];
+    total_visible_stock: number;
+    walk: WalkTheBookResult;
+  };
+  /** Historical trend signals for this leg */
+  trend: LegTrend;
+  /** Estimated Gold cost for this leg at deployable capital */
+  estimated_gold: number;
+}
+
+export interface Opportunity {
+  /** Deterministic key for deduplication, claims, and deep links */
+  id: string;
+  kind: OpportunityKind;
+  league: string;
+  pricing_mode: PricingMode;
+  /** Sequence of item IDs, e.g. [Div, Annul, Chaos, PerfEx, Div] */
+  path: string[];
+  path_names: string[];
+  steps: number;
+  legs: OpportunityLeg[];
+  /** Gross cycle multiplier (e.g. 1.084 = +8.4%) */
+  gross_multiplier: number;
+  /** Gross ROI percentage */
+  roi_pct: number;
+  /** Required hurdle ROI percentage (based on per_hop_hurdle_pct) */
+  hurdle_pct: number;
+  /** ROI above hurdle */
+  net_edge_pct: number;
+  /** Profit % divided by step count */
+  profit_per_hop_pct: number;
+  /** Realistic deployable Divine capital clamped by bottleneck volume & budget */
+  deployable_div: number;
+  /** Minimum hourly leg volume in Divine equivalents across the cycle */
+  bottleneck_volume_div: number;
+  /** Estimated net profit in Divines at deployable_div */
+  est_net_profit_div: number;
+  /** Multi-hour persistence (e.g. profitable in 4 out of last 6 hours) */
+  persistence_hits: number;
+  persistence_window: number;
+  /** Live verification summary */
+  live_leg_count: number;
+  has_live_override: boolean;
+  all_legs_live: boolean;
+  /** Risk flags rolled up across legs */
+  has_crashing_leg: boolean;
+  has_spike_risk: boolean;
+  has_drying_volume: boolean;
+  has_wall_warning: boolean;
+  /** Categories touched (excluding anchor) */
+  categories: ItemCategory[];
+  /** Gold efficiency metrics */
+  total_gold_cost: number;
+  net_div_per_10k_gold: number | null;
+  /** Composite ranking score */
+  score: number;
+  /** Timestamp when computed */
+  computed_at: number;
+}
+
+export interface StaleWantedLeg {
+  have_id: string;
+  want_id: string;
+  have_name: string;
+  want_name: string;
+  opportunity_count: number;
+  top_roi_pct: number;
+  hourly_volume_div: number;
+  last_scanned_at: number | null;
+  last_scanned_by: string | null;
+}
+
+export interface SolverStats {
+  league: string;
+  latest_hour_ts: number | null;
+  node_count: number;
+  edge_count: number;
+  active_live_books: number;
+  cycle_count: number;
+  spread_count: number;
+  cross_base_count: number;
+  solve_ms: number;
+  computed_at: number;
+}
+
+export interface SolverResult {
+  stats: SolverStats;
+  opportunities: Opportunity[];
+  stale_wanted_legs: StaleWantedLeg[];
+}
+
+// ============================================================================
+// Configuration, Claims, Clients, Identity
+// ============================================================================
+
+export interface ScannerConfig {
+  league: string;
+  anchor_currency_id: string;
+  budget_div: number;
+  max_steps: number;
+  per_hop_hurdle_pct: number;
+  volume_alpha: number;
+  min_leg_volume_div: number;
+  min_roi_pct: number;
+  gold_efficiency_enabled: boolean;
+  freshness_ttl_minutes: number;
+  bridge_freshness_ttl_minutes: number;
+  target_freshness_ttl_minutes: number;
+  falling_knife_threshold_pct: number;
+  spike_zscore_threshold: number;
+  ocr_outlier_max_multiplier: number;
+  alert_min_profit_div: number;
+  alert_min_roi_pct: number;
+  alert_cooldown_minutes: number;
+  bridge_currencies: string[];
+  enabled_categories: ItemCategory[];
+}
+
+export const DEFAULT_SCANNER_CONFIG: ScannerConfig = {
+  league: 'auto',
+  anchor_currency_id: ITEM_IDS.DIVINE,
+  budget_div: 50,
+  max_steps: 4,
+  per_hop_hurdle_pct: 1.5,
+  volume_alpha: 0.12,
+  min_leg_volume_div: 5,
+  min_roi_pct: 1.5,
+  gold_efficiency_enabled: false,
+  freshness_ttl_minutes: 15,
+  bridge_freshness_ttl_minutes: 8,
+  target_freshness_ttl_minutes: 30,
+  falling_knife_threshold_pct: -8,
+  spike_zscore_threshold: 2.5,
+  ocr_outlier_max_multiplier: 3.0,
+  alert_min_profit_div: 2.0,
+  alert_min_roi_pct: 5.0,
+  alert_cooldown_minutes: 30,
+  bridge_currencies: [...DEFAULT_BRIDGE_CURRENCIES],
+  enabled_categories: [
+    'CoreCurrency',
+    'AbyssalBones',
+    'VaalCurrency',
+    'Verisium',
+    'UncutGems',
+    'LineageSupportGems',
+    'Essences',
+    'Catalysts',
+    'DeliriumLiquids',
+    'Omens',
+    'RunesAndSoulCores',
+    'PinnacleAndFragments',
+    'Tablets',
+    'Uncategorized',
+  ],
+};
+
+export interface FlipClaim {
+  opportunity_id: string;
+  claimed_by: string;
+  claimed_at: number;
+  expires_at: number;
+}
+
+export interface ClientInfo {
+  id: number;
+  client_name: string;
+  enabled: boolean;
+  created_at: number;
+  last_seen_at: number | null;
+}
+
+export interface UserIdentity {
+  name: string;
+  login: string | null;
+  source: 'tailscale' | 'fallback';
+}
+
+// ============================================================================
+// WebSocket Protocol
+// ============================================================================
+
+export type WsServerMessage =
+  | {
+      type: 'snapshot';
+      payload: {
+        result: SolverResult;
+        config: ScannerConfig;
+        live_books: LiveOrderBook[];
+        claims: FlipClaim[];
+        available_leagues: string[];
+        leagues: LeagueInfo[];
+      };
+    }
+  | {
+      type: 'opportunities_updated';
+      payload: {
+        reason: 'hourly_poll' | 'ocr_push' | 'ocr_rejected' | 'config_updated' | 'manual_scan';
+        result: SolverResult;
+        live_books: LiveOrderBook[];
+        triggered_by?: string;
+      };
+    }
+  | {
+      type: 'config_updated';
+      payload: {
+        config: ScannerConfig;
+        updated_by?: string;
+      };
+    }
+  | {
+      type: 'claims_updated';
+      payload: {
+        claims: FlipClaim[];
+      };
+    }
+  | {
+      type: 'book_pushed';
+      payload: {
+        book: LiveOrderBook;
+      };
+    }
+  | {
+      type: 'pong';
+      payload: { ts: number };
+    };
