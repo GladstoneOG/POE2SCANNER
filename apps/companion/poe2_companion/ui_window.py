@@ -20,6 +20,7 @@ from .ocr_engine import RapidOcrEngine
 from .parser import ApiOrderBookTier
 from .pipeline import ScanOutcome, ScanPipeline, format_ratio_compact, format_stock_compact
 from .roi_wizard import RoiCalibrationWizard
+from .single_instance import SingleInstanceGuard
 from .tray import CompanionTray
 
 # PoE 2 Wraeclast dark-gold palette (matches apps/web)
@@ -39,8 +40,13 @@ SKY = "#38bdf8"
 class CompanionApp:
     """Main Tkinter + System Tray application controller for the PoE 2 OCR Companion."""
 
-    def __init__(self, start_minimized_override: Optional[bool] = None) -> None:
+    def __init__(
+        self,
+        start_minimized_override: Optional[bool] = None,
+        instance_guard: Optional[SingleInstanceGuard] = None,
+    ) -> None:
         enable_windows_dpi_awareness()
+        self._instance_guard = instance_guard
 
         self.config: CompanionConfig = load_config()
         if start_minimized_override is not None:
@@ -122,6 +128,11 @@ class CompanionApp:
             on_quit=lambda: self.root.after(0, self._quit_app),
         )
         self.tray.start()
+
+        if self._instance_guard is not None:
+            self._instance_guard.start_wake_listener(
+                lambda: self.root.after(0, self._show_window)
+            )
 
         # Background warmup of RapidOCR + initial server health / catalog / stale-legs sync
         self.ocr.warmup_async()
@@ -1161,6 +1172,8 @@ class CompanionApp:
         self.hud.hide()
         self.hotkey_listener.stop()
         self.tray.stop()
+        if self._instance_guard is not None:
+            self._instance_guard.release()
         try:
             self.root.destroy()
         except Exception:

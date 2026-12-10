@@ -4,6 +4,7 @@ cd /d "%~dp0"
 
 set "VENV_DIR=%~dp0.venv"
 set "VENV_PY=%VENV_DIR%\Scripts\python.exe"
+set "VENV_PYW=%VENV_DIR%\Scripts\pythonw.exe"
 set "STAMP_FILE=%VENV_DIR%\.deps_installed"
 
 if not exist "%VENV_PY%" (
@@ -35,10 +36,10 @@ if not exist "%STAMP_FILE%" (
     echo installed > "%STAMP_FILE%"
 )
 
-echo [PoE2 Companion] Starting OCR Companion...
-"%VENV_PY%" -m poe2_companion %*
-if errorlevel 1 (
-    echo.
-    echo [PoE2 Companion] Exited with error code %ERRORLEVEL%.
-    pause
+if exist "%VENV_PYW%" (
+    start "" "%VENV_PYW%" -m poe2_companion %*
+    exit /b 0
 )
+
+start "" "%VENV_PY%" -m poe2_companion %*
+exit /b 0
