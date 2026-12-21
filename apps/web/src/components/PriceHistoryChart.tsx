@@ -9,7 +9,7 @@ import {
 } from 'lightweight-charts';
 import { ExternalLink } from 'lucide-react';
 import { fetchPairHistory, type PairHistoryResponse } from '../lib/api';
-import { formatRatio } from '../lib/format';
+import { formatRatio, formatWibDateTime, formatWibTime } from '../lib/format';
 
 interface PriceHistoryChartProps {
   haveId: string;
@@ -70,10 +70,14 @@ export function PriceHistoryChart({
       rightPriceScale: {
         borderColor: '#27272a',
       },
+      localization: {
+        timeFormatter: (time: number) => formatWibDateTime(time),
+      },
       timeScale: {
         borderColor: '#27272a',
         timeVisible: true,
         secondsVisible: false,
+        tickMarkFormatter: (time: number) => formatWibTime(time).replace(' WIB', ''),
       },
       crosshair: {
         vertLine: { color: '#52525b' },

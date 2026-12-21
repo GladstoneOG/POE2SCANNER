@@ -1,7 +1,14 @@
 import { useEffect, useState } from 'react';
-import type { Opportunity, ScannerConfig } from '@poe2-scanner/shared';
+import {
+  ANCHOR_CURRENCY_OPTIONS,
+  getAnchorCurrencyOption,
+  getItemMetadata,
+  type Opportunity,
+  type ScannerConfig,
+} from '@poe2-scanner/shared';
 import { Coins, Compass, Layers, Sparkles, TrendingUp } from 'lucide-react';
-import { formatDiv, formatPct } from '../lib/format';
+import { CurrencyOrbBadge } from './CurrencyOrbBadge';
+import { formatInt, formatPct, formatPreset } from '../lib/format';
 
 interface QuickControlsBarProps {
   config: ScannerConfig;
@@ -12,7 +19,6 @@ interface QuickControlsBarProps {
   onSelectTop?: (opp: Opportunity) => void;
 }
 
-const BUDGET_PRESETS = [10, 50, 100, 250];
 const HOP_OPTIONS = [2, 3, 4, 5];
 
 export function QuickControlsBar({
@@ -23,12 +29,14 @@ export function QuickControlsBar({
   onUpdateConfig,
   onSelectTop,
 }: QuickControlsBarProps) {
-  const [budgetDraft, setBudgetDraft] = useState(String(config.budget_div));
+  const anchorOpt = getAnchorCurrencyOption(config.anchor_currency_id);
+  const anchorUnit = getItemMetadata(config.anchor_currency_id).shortName;
+  const [budgetDraft, setBudgetDraft] = useState(String(Math.round(config.budget_div)));
   const [minRoiDraft, setMinRoiDraft] = useState(String(config.min_roi_pct));
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   useEffect(() => {
-    setBudgetDraft(String(config.budget_div));
+    setBudgetDraft(String(Math.round(config.budget_div)));
   }, [config.budget_div]);
 
   useEffect(() => {
@@ -44,12 +52,25 @@ export function QuickControlsBar({
     }
   };
 
+  const handleSelectAnchor = (currencyId: string) => {
+    if (currencyId === config.anchor_currency_id) return;
+    const nextOpt = getAnchorCurrencyOption(currencyId);
+    const nextBridges = config.bridge_currencies.includes(nextOpt.id)
+      ? config.bridge_currencies
+      : [...config.bridge_currencies, nextOpt.id];
+    void applyPatch('anchor', {
+      anchor_currency_id: nextOpt.id,
+      budget_div: nextOpt.defaultBudget,
+      bridge_currencies: nextBridges,
+    });
+  };
+
   const commitBudget = () => {
-    const parsed = Number(budgetDraft);
+    const parsed = Math.floor(Number(budgetDraft));
     if (Number.isFinite(parsed) && parsed >= 1 && parsed !== config.budget_div) {
       void applyPatch('budget', { budget_div: parsed });
     } else {
-      setBudgetDraft(String(config.budget_div));
+      setBudgetDraft(String(Math.round(config.budget_div)));
     }
   };
 
@@ -66,7 +87,35 @@ export function QuickControlsBar({
     <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-12">
       {/* Quick Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-900 px-3.5 py-2.5 lg:col-span-8">
-        {/* Bankroll Budget (Div) */}
+        {/* Starting Currency Selector (Div / Chaos / Ex) */}
+        <div>
+          <div className="text-[10px] font-medium text-zinc-400 uppercase">Start Currency</div>
+          <div className="mt-0.5 inline-flex rounded border border-zinc-800 bg-zinc-950 p-0.5">
+            {ANCHOR_CURRENCY_OPTIONS.map((opt) => {
+              const active = config.anchor_currency_id === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={busyKey === 'anchor'}
+                  onClick={() => handleSelectAnchor(opt.id)}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold ${
+                    active
+                      ? 'bg-amber-500/20 text-amber-300'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <CurrencyOrbBadge itemId={opt.id} />
+                  {opt.shortName}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="hidden h-7 w-px bg-zinc-800 sm:block" />
+
+        {/* Bankroll Budget (Active Anchor Currency, integer only) */}
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1.5">
             <Coins className="h-4 w-4 text-amber-400" />
@@ -76,35 +125,35 @@ export function QuickControlsBar({
                 <input
                   type="number"
                   min={1}
-                  step={5}
-                  aria-label="Bankroll Budget in Divines"
+                  step={anchorOpt.budgetStep}
+                  aria-label={`Bankroll Budget in ${anchorOpt.label}`}
                   value={budgetDraft}
                   onChange={(e) => setBudgetDraft(e.target.value)}
                   onBlur={commitBudget}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') e.currentTarget.blur();
                   }}
-                  className="w-16 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 font-mono text-xs font-semibold text-amber-300 focus:border-amber-500 focus:outline-none"
+                  className="w-20 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 font-mono text-xs font-semibold text-amber-300 focus:border-amber-500 focus:outline-none"
                 />
-                <span className="text-[11px] text-zinc-400">Div</span>
+                <span className="text-[11px] text-zinc-400">{anchorUnit}</span>
               </div>
             </div>
           </div>
 
           <div className="flex items-center gap-1">
-            {BUDGET_PRESETS.map((val) => (
+            {anchorOpt.budgetPresets.map((val) => (
               <button
                 key={val}
                 type="button"
                 disabled={busyKey === 'budget'}
                 onClick={() => void applyPatch('budget', { budget_div: val })}
                 className={`rounded border px-2 py-0.5 font-mono text-[11px] ${
-                  config.budget_div === val
+                  Math.round(config.budget_div) === val
                     ? 'border-amber-500/60 bg-amber-500/15 font-semibold text-amber-300'
                     : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
                 }`}
               >
-                {val}d
+                {formatPreset(val)}
               </button>
             ))}
           </div>
@@ -203,7 +252,7 @@ export function QuickControlsBar({
               Gold Efficiency
             </div>
             <div className="text-[10px] opacity-75">
-              {config.gold_efficiency_enabled ? 'Div / 10k Gold ON' : 'OFF'}
+              {config.gold_efficiency_enabled ? `${anchorUnit} / 10k Gold ON` : 'OFF'}
             </div>
           </div>
         </button>
@@ -230,15 +279,20 @@ export function QuickControlsBar({
                 <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-200">
                   {topOpportunity.pricing_mode}
                 </span>
-                <span>Cap {formatDiv(topOpportunity.deployable_div)}d</span>
+                <span>
+                  Cap {formatInt(topOpportunity.deployable_div)}{' '}
+                  {topOpportunity.anchor_short_name || anchorUnit}
+                </span>
                 <span>·</span>
                 <span>{liveBookCount} Live</span>
               </div>
             </div>
             <div className="shrink-0 text-right">
               <div className="font-mono text-sm font-bold text-amber-300">
-                +{formatDiv(topOpportunity.est_net_profit_div)}{' '}
-                <span className="text-[11px] font-normal text-amber-400/80">Div</span>
+                +{formatInt(topOpportunity.est_net_profit_div)}{' '}
+                <span className="text-[11px] font-normal text-amber-400/80">
+                  {topOpportunity.anchor_short_name || anchorUnit}
+                </span>
               </div>
               <div className="font-mono text-xs font-semibold text-emerald-400">
                 {formatPct(topOpportunity.roi_pct, true)}

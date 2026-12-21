@@ -63,11 +63,12 @@ async function waitForMessage(
 }
 
 describe('Phase 3 Embedded Discord Bot, Slash Commands & Alert Deduplication', () => {
-  it('registers all 6 required slash commands cleanly', () => {
+  it('registers all 7 required slash commands cleanly', () => {
     const cmds = buildSlashCommands().map((c) => c.toJSON());
     const names = cmds.map((c) => c.name);
-    assert.deepEqual(names, ['budget', 'maxsteps', 'gold', 'freshness', 'scan', 'pair']);
+    assert.deepEqual(names, ['budget', 'currency', 'maxsteps', 'gold', 'freshness', 'scan', 'pair']);
     assert.equal(cmds.find((c) => c.name === 'budget')?.options?.[0]?.name, 'divs');
+    assert.equal(cmds.find((c) => c.name === 'currency')?.options?.[0]?.name, 'currency');
     assert.equal(cmds.find((c) => c.name === 'maxsteps')?.options?.[0]?.name, 'steps');
     assert.equal(cmds.find((c) => c.name === 'gold')?.options?.[0]?.name, 'mode');
     assert.equal(cmds.find((c) => c.name === 'freshness')?.options?.[0]?.name, 'minutes');
@@ -151,6 +152,22 @@ describe('Phase 3 Embedded Discord Bot, Slash Commands & Alert Deduplication', (
       const alertEmbed = buildOpportunityAlertEmbed(topOpp, 'hourly_poll', dashboardUrl).toJSON();
       assert.ok(alertEmbed.url?.startsWith('https://poe2-scanner.tailnet.ts.net/?opp='));
       assert.ok(alertEmbed.fields?.some((f) => f.name === 'Gold Efficiency'));
+
+      // /currency Chaos
+      const r7 = executeSlashCommand(
+        service,
+        'currency',
+        { currency: ITEM_IDS.CHAOS, budget: 500 },
+        'Alex',
+        dashboardUrl,
+      );
+      assert.ok(r7.content?.includes('Chaos Orb'));
+      assert.equal(db.getConfig().anchor_currency_id, ITEM_IDS.CHAOS);
+      assert.equal(db.getConfig().budget_div, 500);
+      await waitForMessage(
+        messages,
+        (m) => m.type === 'config_updated' && m.payload.config.anchor_currency_id === ITEM_IDS.CHAOS,
+      );
     } finally {
       ws.close();
       await app.close();

@@ -1,8 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { Opportunity, ScannerConfig, UserIdentity } from '@poe2-scanner/shared';
+import { getItemMetadata, type Opportunity, type ScannerConfig, type UserIdentity } from '@poe2-scanner/shared';
 import {
   Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
   Coins,
+  Hammer,
   Radio,
   RefreshCw,
   Settings,
@@ -27,8 +31,10 @@ import { OpportunitiesTable } from './components/OpportunitiesTable';
 import { OpportunityDrawer } from './components/OpportunityDrawer';
 import { LiveCoveragePanel } from './components/LiveCoveragePanel';
 import { SettingsPanel } from './components/SettingsPanel';
+import { CraftingGuidePanel } from './components/CraftingGuidePanel';
+import { formatInt, formatWibDateTime, formatWibTime } from './lib/format';
 
-type TabKey = 'opportunities' | 'coverage' | 'settings';
+type TabKey = 'opportunities' | 'crafting' | 'coverage' | 'settings';
 
 export function App() {
   const stream = useScannerStream();
@@ -117,8 +123,31 @@ export function App() {
   };
 
   const stats = stream.result?.stats;
+  const poller = stream.poller;
   const freshLiveCount = stats?.active_live_books ?? 0;
   const opportunities = stream.result?.opportunities ?? [];
+
+  const pollerTooltip = useMemo(() => {
+    if (!poller) return 'Hourly GGG API poller status unavailable';
+    const lines: string[] = [`Status: ${poller.status.toUpperCase()}`];
+    if (poller.last_poll_at) {
+      lines.push(`Last poll: ${formatWibDateTime(poller.last_poll_at)}`);
+    }
+    if (poller.last_success_at) {
+      lines.push(`Last success: ${formatWibDateTime(poller.last_success_at)}`);
+    }
+    if (poller.last_ingested_hour_ts) {
+      const mkt = poller.last_market_count != null ? ` (${poller.last_market_count} markets)` : '';
+      lines.push(`Last ingested bucket: ${formatWibDateTime(poller.last_ingested_hour_ts)}${mkt}`);
+    }
+    if (poller.next_poll_at) {
+      lines.push(`Next poll: ${formatWibDateTime(poller.next_poll_at)}`);
+    }
+    if (poller.last_error) {
+      lines.push(`Error: ${poller.last_error}`);
+    }
+    return lines.join('\n');
+  }, [poller]);
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
@@ -179,12 +208,47 @@ export function App() {
               <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
                 <span>
                   {stats?.latest_hour_ts
-                    ? `GGG Snapshot: ${new Date(stats.latest_hour_ts * 1000).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })} UTC`
+                    ? `GGG Snapshot: ${formatWibTime(stats.latest_hour_ts)}`
                     : 'Waiting for snapshot…'}
                 </span>
+                {poller && (
+                  <>
+                    <span>·</span>
+                    <span
+                      title={pollerTooltip}
+                      className={`inline-flex cursor-help items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        poller.status === 'ok'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : poller.status === 'error'
+                            ? 'bg-rose-500/15 text-rose-300'
+                            : poller.status === 'waiting'
+                              ? 'bg-amber-500/15 text-amber-300'
+                              : poller.status === 'polling'
+                                ? 'bg-sky-500/15 text-sky-300'
+                                : 'bg-zinc-800 text-zinc-400'
+                      }`}
+                    >
+                      {poller.status === 'ok' ? (
+                        <CheckCircle2 className="h-3 w-3" />
+                      ) : poller.status === 'error' ? (
+                        <AlertTriangle className="h-3 w-3" />
+                      ) : poller.status === 'polling' ? (
+                        <RefreshCw className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Clock className="h-3 w-3" />
+                      )}
+                      {poller.status === 'ok'
+                        ? `Poll OK${poller.last_poll_at ? ` · ${formatWibTime(poller.last_poll_at)}` : ''}`
+                        : poller.status === 'error'
+                          ? `Poll Failed${poller.consecutive_failures > 1 ? ` (×${poller.consecutive_failures})` : ''}${poller.last_poll_at ? ` · ${formatWibTime(poller.last_poll_at)}` : ''}`
+                          : poller.status === 'waiting'
+                            ? `CDN Pending${poller.last_poll_at ? ` · ${formatWibTime(poller.last_poll_at)}` : ''}`
+                            : poller.status === 'polling'
+                              ? 'Polling GGG…'
+                              : 'Poll Idle'}
+                    </span>
+                  </>
+                )}
                 {stats && (
                   <>
                     <span>·</span>
@@ -264,6 +328,7 @@ export function App() {
             {(
               [
                 ['opportunities', 'Opportunities', TrendingUp],
+                ['crafting', 'Crafting Guide', Hammer],
                 ['coverage', 'Live Coverage', Radio],
                 ['settings', 'Settings', Settings],
               ] as const
@@ -291,7 +356,11 @@ export function App() {
 
           <div className="hidden items-center gap-3 text-[11px] text-zinc-400 md:flex">
             <span>
-              Budget: <strong className="font-mono text-amber-300">{stream.config.budget_div} Div</strong>
+              Budget:{' '}
+              <strong className="font-mono text-amber-300">
+                {formatInt(stream.config.budget_div)}{' '}
+                {getItemMetadata(stream.config.anchor_currency_id).shortName}
+              </strong>
             </span>
             <span>
               Hops: <strong className="font-mono text-zinc-200">{stream.config.max_steps}</strong>
@@ -344,6 +413,8 @@ export function App() {
               onToggleClaim={(id) => void handleToggleClaim(id)}
             />
           </div>
+        ) : activeTab === 'crafting' ? (
+          <CraftingGuidePanel />
         ) : activeTab === 'coverage' ? (
           <LiveCoveragePanel
             liveBooks={stream.liveBooks}

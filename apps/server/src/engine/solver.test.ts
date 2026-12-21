@@ -48,7 +48,7 @@ describe('Phase 1 Market Engine & Multi-Hop DFS Solver', () => {
     // Plant a 4-hop profitable cycle with ~12% gross gain:
     // 1. Div -> Annul:      1 Div = 10 Annul       (vol: 500 Div <-> 5000 Annul)
     // 2. Annul -> Chaos:    1 Annul = 2 Chaos      (vol: 2000 Annul <-> 4000 Chaos => 200 Div vol)
-    // 3. Chaos -> PerfEx:   20 Chaos = 1 PerfEx    (vol: 1000 Chaos <-> 50 PerfEx => 50 Div vol -> BOTTLENECK!)
+    // 3. Chaos -> PerfEx:   20 Chaos = 1 PerfEx    (vol: 2000 Chaos <-> 100 PerfEx => 100 Div vol -> BOTTLENECK!)
     // 4. PerfEx -> Div:     1 PerfEx = 1.12 Div    (vol: 200 PerfEx <-> 224 Div)
     // Net multiplier: 10 * 2 * (1/20) * 1.12 = 1.12 (+12.0% ROI!)
     // Also add fair direct pairs so no 2-hop or 3-hop shortcuts mimic the 4-hop cycle.
@@ -59,7 +59,7 @@ describe('Phase 1 Market Engine & Multi-Hop DFS Solver', () => {
       rows.push(
         makeRow(ts, ITEM_IDS.DIVINE, ITEM_IDS.ANNUL, 500, 5000, 1.005),
         makeRow(ts, ITEM_IDS.ANNUL, ITEM_IDS.CHAOS, 2000, 4000, 1.005),
-        makeRow(ts, ITEM_IDS.CHAOS, ITEM_IDS.PERFECT_EXALTED, 1000, 50, 1.005),
+        makeRow(ts, ITEM_IDS.CHAOS, ITEM_IDS.PERFECT_EXALTED, 2000, 100, 1.005),
         makeRow(ts, ITEM_IDS.PERFECT_EXALTED, ITEM_IDS.DIVINE, 200, 200 * mult, 1.005),
       );
     }
@@ -90,13 +90,24 @@ describe('Phase 1 Market Engine & Multi-Hop DFS Solver', () => {
 
     assert.ok(planted, 'Expected solver to find planted 4-hop cycle Div -> Annul -> Chaos -> PerfEx -> Div');
     assert.equal(planted.steps, 4);
-    assert.ok(Math.abs(planted.roi_pct - 12.0) < 0.2, `Expected ~12% ROI, got ${planted.roi_pct}`);
+    assert.equal(planted.anchor_currency_id, ITEM_IDS.DIVINE);
+    assert.equal(planted.anchor_short_name, 'Div');
     assert.equal(planted.hurdle_pct, 3.0); // (4 - 2) * 1.5%
-    assert.ok(Math.abs(planted.profit_per_hop_pct - 3.0) < 0.1);
 
-    // Bottleneck leg is Chaos -> PerfEx (~50-56 Div vol); deployable = min(50, 0.1 * ~53) ≈ 5.3 Div
-    assert.ok(planted.deployable_div < 10 && planted.deployable_div > 4, `Expected clamped deployable_div ~5.3, got ${planted.deployable_div}`);
-    assert.ok(Math.abs(planted.est_net_profit_div - planted.deployable_div * 0.12) < 0.05);
+    // Bottleneck leg is Chaos -> PerfEx (100 Div vol); cap = min(50, 0.1 * 100) = 10 Div.
+    // Optimal strict whole-Div start within 10 Div: 9 Div -> 90 Annul -> 180 Chaos -> 9 PerfEx -> 10 Div (+1 Div, +11.1% ROI)
+    assert.ok(Number.isInteger(planted.deployable_div), 'deployable_div must be an integer');
+    assert.ok(Number.isInteger(planted.end_anchor_int), 'end_anchor_int must be an integer');
+    assert.ok(Number.isInteger(planted.est_net_profit_div), 'est_net_profit_div must be an integer');
+    assert.equal(planted.deployable_div, 9);
+    assert.equal(planted.end_anchor_int, 10);
+    assert.equal(planted.est_net_profit_div, 1);
+    assert.ok(Math.abs(planted.roi_pct - (1 / 9) * 100) < 0.2, `Expected ~11.1% integer ROI, got ${planted.roi_pct}`);
+    assert.ok(Math.abs(planted.profit_per_hop_pct - ((1 / 9) * 100) / 4) < 0.1);
+    for (const leg of planted.legs) {
+      assert.ok(Number.isInteger(leg.have_qty_int) && leg.have_qty_int >= 1);
+      assert.ok(Number.isInteger(leg.want_qty_int) && leg.want_qty_int >= 1);
+    }
 
     // Multi-hour persistence: profitable in 4 out of 6 hours
     assert.equal(planted.persistence_hits, 4);
@@ -214,8 +225,12 @@ describe('Phase 1 Market Engine & Multi-Hop DFS Solver', () => {
     assert.equal(liveVwap.live_leg_count, 1);
     assert.equal(liveVwap.legs[0].source, 'LIVE');
     assert.equal(liveVwap.legs[0].live_book?.submitted_by, 'Alex');
-    // Weighted sweep for 10 Div: 5 Div @ 57 + 5 Div @ 55 = 560 Chaos -> 56.0 ratio -> +12% ROI!
-    assert.ok(Math.abs(liveVwap.legs[0].effective_ratio - 56) < 0.1);
+    // Budget is 10 Div, and the exact integer sweet spot is 8 Div (5 @ 57 + 3 @ 55 = 450 Chaos -> 4500 Ex -> 9 Div),
+    // earning the same +1 whole Div profit as 10 Div with 0 dust and less capital at risk (+12.5% ROI)!
+    assert.equal(liveVwap.deployable_div, 8);
+    assert.equal(liveVwap.end_anchor_int, 9);
+    assert.equal(liveVwap.est_net_profit_div, 1);
+    assert.ok(Math.abs(liveVwap.legs[0].effective_ratio - 450 / 8) < 0.1);
 
     // Solve 10 minutes after capture (past 8m bridge TTL) -> LIVE book expired!
     const expiredRes = solveMarket(db, cfg, { nowSec: nowHour + 50 + 600 });
@@ -301,12 +316,9 @@ describe('Phase 1 Market Engine & Multi-Hop DFS Solver', () => {
       (o) => o.pricing_mode === 'LIMIT' && o.path.includes(embrace),
     );
     assert.ok(embraceOpp, 'Expected valid opportunity when budget affords >= 1 full unit');
-    const boughtUnits = embraceOpp.deployable_div * embraceOpp.legs[0].effective_ratio;
-    assert.ok(
-      Math.abs(boughtUnits - 1) < 1e-6,
-      `Expected deployable_div to cap at 1 whole unit, got ${boughtUnits} units (${embraceOpp.deployable_div} Div)`,
-    );
-    assert.ok(embraceOpp.deployable_div < 1400, `Expected deployable_div ~1326 Div, got ${embraceOpp.deployable_div}`);
+    assert.ok(Number.isInteger(embraceOpp.deployable_div), 'deployable_div must be an exact integer');
+    assert.equal(embraceOpp.legs[0].want_qty_int, 1, 'Expected integer I Want capped at 1 whole Embrace');
+    assert.ok(embraceOpp.deployable_div < 1400, `Expected deployable_div ~1322 Div, got ${embraceOpp.deployable_div}`);
 
     db.close();
   });
@@ -352,7 +364,8 @@ describe('Phase 1 Market Engine & Multi-Hop DFS Solver', () => {
 
     db.close();
 
-    // Verify valid 1-Div trade with non-integer cheap-item rate (e.g. 1 Div = 99.7 Chaos) is NOT falsely dropped
+    // Verify a 1-Div budget on a +10% cycle is realistically rejected under integer-only exchange rules
+    // (cannot receive 1.1 Div in-game!), while a 10-Div budget returns +1 whole Div (10 -> 11 Div)
     const db2 = new ScannerDb(':memory:');
     db2.insertSnapshotRows([
       makeRow(nowHour, ITEM_IDS.DIVINE, ITEM_IDS.CHAOS, 1000, 99700, 1.005), // 1 Div = 99.7 Chaos
@@ -364,9 +377,100 @@ describe('Phase 1 Market Engine & Multi-Hop DFS Solver', () => {
       { ...DEFAULT_SCANNER_CONFIG, league: 'Standard', budget_div: 1, min_roi_pct: 1.5 },
       { nowSec: nowHour + 60 },
     );
-    const cheapCycle = res1Div.opportunities.find((o) => o.pricing_mode === 'VWAP' && o.steps === 3);
-    assert.ok(cheapCycle, 'Expected valid 1-Div cycle with non-integer Chaos rate to be preserved');
-    assert.ok(Math.abs(cheapCycle.deployable_div - 1) < 1e-6);
+    assert.equal(
+      res1Div.opportunities.filter((o) => o.pricing_mode === 'VWAP').length,
+      0,
+      'Must reject 1-Div +10% cycle because +0.10 Div cannot be received as an integer in-game',
+    );
+
+    const res10Div = solveMarket(
+      db2,
+      { ...DEFAULT_SCANNER_CONFIG, league: 'Standard', budget_div: 10, min_roi_pct: 1.5 },
+      { nowSec: nowHour + 60 },
+    );
+    const cheapCycle = res10Div.opportunities.find((o) => o.pricing_mode === 'VWAP' && o.steps === 3);
+    assert.ok(cheapCycle, 'Expected valid 10-Div cycle yielding +1 whole Div');
+    assert.equal(cheapCycle.deployable_div, 10);
+    assert.equal(cheapCycle.end_anchor_int, 11);
+    assert.equal(cheapCycle.est_net_profit_div, 1);
     db2.close();
+  });
+
+  it('supports starting in Chaos Orb or Exalted Orb while keeping min_leg_volume_div in true Div/h', () => {
+    const db = new ScannerDb(':memory:');
+    const nowHour = 1796800000;
+    const deadOmen = 'Metadata/Items/Currency/OmenOnChaosPrefix';
+
+    // Liquid market (1 Div = 50 Chaos = 500 Exalt):
+    // Chaos -> Exalt (1:11) -> Div (500:1) -> Chaos (1:50) => +10% cycle!
+    // Also add a dead 0.5-Div/h Exalt<->Omen pair (250 Ex/h) that must be filtered out by min_leg_volume_div=5 Div/h!
+    db.insertSnapshotRows([
+      makeRow(nowHour, ITEM_IDS.DIVINE, ITEM_IDS.CHAOS, 500, 25000, 1.005), // 500 Div vol
+      makeRow(nowHour, ITEM_IDS.CHAOS, ITEM_IDS.EXALTED, 5000, 55000, 1.005), // 100 Div vol
+      makeRow(nowHour, ITEM_IDS.EXALTED, ITEM_IDS.DIVINE, 50000, 100, 1.005), // 100 Div vol
+      makeRow(nowHour, ITEM_IDS.EXALTED, deadOmen, 250, 50, 1.005), // only 0.5 Div vol!
+      makeRow(nowHour, deadOmen, ITEM_IDS.CHAOS, 50, 500, 1.005), // inflated dead pair
+    ]);
+
+    // 1. Anchor in Chaos Orb with 100 Chaos budget (~2 Div): impossible in Div mode, profitable in Chaos mode!
+    const chaosRes = solveMarket(
+      db,
+      {
+        ...DEFAULT_SCANNER_CONFIG,
+        league: 'Standard',
+        anchor_currency_id: ITEM_IDS.CHAOS,
+        budget_div: 100,
+        min_leg_volume_div: 5,
+        min_roi_pct: 1.5,
+      },
+      { nowSec: nowHour + 60 },
+    );
+    const chaosCycle = chaosRes.opportunities.find(
+      (o) => o.pricing_mode === 'VWAP' && o.path[0] === ITEM_IDS.CHAOS && o.path[o.path.length - 1] === ITEM_IDS.CHAOS,
+    );
+    assert.ok(chaosCycle, 'Expected profitable integer cycle starting and ending in Chaos Orb');
+    assert.equal(chaosCycle.anchor_currency_id, ITEM_IDS.CHAOS);
+    assert.equal(chaosCycle.anchor_short_name, 'Chaos');
+    assert.ok(Number.isInteger(chaosCycle.deployable_div) && chaosCycle.deployable_div <= 100);
+    assert.ok(chaosCycle.est_net_profit_div >= 1 && Number.isInteger(chaosCycle.est_net_profit_div));
+    assert.equal(
+      chaosRes.opportunities.some((o) => o.path.includes(deadOmen)),
+      false,
+      'Dead 0.5-Div/h Omen market must remain filtered out when anchored in Chaos',
+    );
+
+    // 2. Anchor in Exalted Orb with 1000 Exalt budget (~2 Div)
+    const exaltRes = solveMarket(
+      db,
+      {
+        ...DEFAULT_SCANNER_CONFIG,
+        league: 'Standard',
+        anchor_currency_id: ITEM_IDS.EXALTED,
+        budget_div: 1000,
+        min_leg_volume_div: 5,
+        min_roi_pct: 1.5,
+      },
+      { nowSec: nowHour + 60 },
+    );
+    const exaltCycle = exaltRes.opportunities.find(
+      (o) => o.pricing_mode === 'VWAP' && o.path[0] === ITEM_IDS.EXALTED && o.path[o.path.length - 1] === ITEM_IDS.EXALTED,
+    );
+    assert.ok(exaltCycle, 'Expected profitable integer cycle starting and ending in Exalted Orb');
+    assert.equal(exaltCycle.anchor_currency_id, ITEM_IDS.EXALTED);
+    assert.equal(exaltCycle.anchor_short_name, 'Ex');
+    assert.ok(Number.isInteger(exaltCycle.deployable_div) && exaltCycle.deployable_div <= 1000);
+    assert.ok(exaltCycle.est_net_profit_div >= 10, `Expected >= 10 Ex profit, got ${exaltCycle.est_net_profit_div}`);
+    // True Div profit should be ~0.2 Div (much smaller than raw Exalt integer profit!)
+    assert.ok(
+      exaltCycle.est_net_profit_true_div > 0 && exaltCycle.est_net_profit_true_div < 1,
+      `Expected est_net_profit_true_div in (0, 1), got ${exaltCycle.est_net_profit_true_div}`,
+    );
+    assert.equal(
+      exaltRes.opportunities.some((o) => o.path.includes(deadOmen)),
+      false,
+      'Dead 0.5-Div/h Omen market must remain filtered out when anchored in Exalted',
+    );
+
+    db.close();
   });
 });

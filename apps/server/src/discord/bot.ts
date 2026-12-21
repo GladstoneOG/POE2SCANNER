@@ -46,7 +46,8 @@ export function selectAlertableOpportunities(
 
   const eligible = opportunities.filter((opp) => {
     if (opp.has_crashing_leg) return false;
-    if (opp.est_net_profit_div < config.alert_min_profit_div) return false;
+    const profitTrueDiv = opp.est_net_profit_true_div ?? opp.est_net_profit_div;
+    if (profitTrueDiv < config.alert_min_profit_div) return false;
     if (opp.roi_pct < config.alert_min_roi_pct) return false;
     if (reason === 'ocr_push' && !opp.has_live_override) return false;
 
@@ -55,12 +56,15 @@ export function selectAlertableOpportunities(
     return true;
   });
 
-  // Prioritize live-verified chains first, then highest Est. Net Profit (Div)
+  // Prioritize live-verified chains first, then highest Est. Net Profit (true Div eq.)
   eligible.sort((a, b) => {
     if (a.has_live_override !== b.has_live_override) {
       return a.has_live_override ? -1 : 1;
     }
-    return b.est_net_profit_div - a.est_net_profit_div;
+    return (
+      (b.est_net_profit_true_div ?? b.est_net_profit_div) -
+      (a.est_net_profit_true_div ?? a.est_net_profit_div)
+    );
   });
 
   const picked = eligible.slice(0, maxPerBurst);
@@ -156,6 +160,8 @@ export class DiscordScannerBot {
       await interaction.deferReply();
       const options: Record<string, string | number | boolean | null | undefined> = {
         divs: interaction.options.getNumber('divs'),
+        currency: interaction.options.getString('currency'),
+        budget: interaction.options.getInteger('budget'),
         steps: interaction.options.getInteger('steps'),
         mode: interaction.options.getString('mode'),
         minutes: interaction.options.getInteger('minutes'),

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ALL_ITEM_CATEGORIES,
   ITEM_CATEGORY_LABELS,
+  getItemMetadata,
   type FlipClaim,
   type ItemCategory,
   type Opportunity,
@@ -26,7 +27,7 @@ import {
 } from 'lucide-react';
 import { CurrencyOrbBadge } from './CurrencyOrbBadge';
 import { Sparkline } from './Sparkline';
-import { formatAge, formatCountdown, formatDiv, formatPct } from '../lib/format';
+import { formatAge, formatCountdown, formatDiv, formatInt, formatPct } from '../lib/format';
 
 const PAGE_SIZE = 10;
 
@@ -106,6 +107,7 @@ export function OpportunitiesTable({
   const [sortKey, setSortKey] = useState<SortKey>('score');
   const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
   const [page, setPage] = useState(1);
+  const anchorUnit = getItemMetadata(config.anchor_currency_id).shortName;
 
   useEffect(() => {
     if (!catMenuOpen) return;
@@ -387,7 +389,7 @@ export function OpportunitiesTable({
               <SortHeader label="Per Hop" k="profit_per_hop_pct" sortKey={sortKey} onSort={handleSort} />
               {config.gold_efficiency_enabled && (
                 <SortHeader
-                  label="Div / 10k Gold"
+                  label={`${anchorUnit} / 10k Gold`}
                   k="net_div_per_10k_gold"
                   sortKey={sortKey}
                   onSort={handleSort}
@@ -553,13 +555,18 @@ export function OpportunitiesTable({
 
                     {/* Trade Cap */}
                     <td className="px-3 py-2 text-right font-mono text-zinc-200">
-                      {formatDiv(opp.deployable_div)}
+                      {formatInt(opp.deployable_div)}{' '}
+                      <span className="text-[10px] text-zinc-500">
+                        {opp.anchor_short_name || anchorUnit}
+                      </span>
                     </td>
 
                     {/* Net Profit */}
                     <td className="px-3 py-2 text-right font-mono font-semibold text-amber-300">
-                      +{formatDiv(opp.est_net_profit_div)}{' '}
-                      <span className="text-[10px] font-normal text-amber-400/70">Div</span>
+                      +{formatInt(opp.est_net_profit_div)}{' '}
+                      <span className="text-[10px] font-normal text-amber-400/70">
+                        {opp.anchor_short_name || anchorUnit}
+                      </span>
                     </td>
 
                     {/* ROI % */}

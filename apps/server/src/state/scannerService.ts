@@ -10,6 +10,7 @@ import {
   type LeagueInfo,
   type LiveBookPushPayload,
   type LiveOrderBook,
+  type PollerStatus,
   type ScannerConfig,
   type SolverResult,
 } from '@poe2-scanner/shared';
@@ -37,10 +38,29 @@ export interface PushBookOutcome {
 export class ScannerService extends EventEmitter {
   private latestResult: SolverResult;
   private officialActiveLeagues: string[] = [];
+  private pollerStatus: PollerStatus = {
+    status: 'idle',
+    last_poll_at: null,
+    last_success_at: null,
+    last_ingested_hour_ts: null,
+    last_market_count: null,
+    last_error: null,
+    consecutive_failures: 0,
+    next_poll_at: null,
+  };
 
   constructor(public readonly db: ScannerDb) {
     super();
     this.latestResult = solveMarket(this.db, this.db.getConfig());
+  }
+
+  public getPollerStatus(): PollerStatus {
+    return { ...this.pollerStatus };
+  }
+
+  public setPollerStatus(status: PollerStatus): void {
+    this.pollerStatus = { ...status };
+    this.emit('poller_updated', { poller: this.getPollerStatus() });
   }
 
   public setOfficialActiveLeagues(leagues: string[]): void {

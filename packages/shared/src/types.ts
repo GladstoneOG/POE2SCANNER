@@ -121,6 +121,48 @@ export const DEFAULT_BRIDGE_CURRENCIES: string[] = [
   ITEM_IDS.PERFECT_EXALTED,
 ];
 
+export interface AnchorCurrencyOption {
+  id: string;
+  label: string;
+  shortName: string;
+  defaultBudget: number;
+  budgetPresets: number[];
+  budgetStep: number;
+}
+
+export const ANCHOR_CURRENCY_OPTIONS: AnchorCurrencyOption[] = [
+  {
+    id: ITEM_IDS.DIVINE,
+    label: 'Divine Orb',
+    shortName: 'Div',
+    defaultBudget: 50,
+    budgetPresets: [10, 50, 100, 250],
+    budgetStep: 1,
+  },
+  {
+    id: ITEM_IDS.CHAOS,
+    label: 'Chaos Orb',
+    shortName: 'Chaos',
+    defaultBudget: 500,
+    budgetPresets: [100, 500, 1000, 5000],
+    budgetStep: 10,
+  },
+  {
+    id: ITEM_IDS.EXALTED,
+    label: 'Exalted Orb',
+    shortName: 'Ex',
+    defaultBudget: 1000,
+    budgetPresets: [500, 1000, 5000, 10000],
+    budgetStep: 50,
+  },
+];
+
+export function getAnchorCurrencyOption(anchorId: string): AnchorCurrencyOption {
+  const found = ANCHOR_CURRENCY_OPTIONS.find((opt) => opt.id === anchorId);
+  if (found) return found;
+  return ANCHOR_CURRENCY_OPTIONS[0];
+}
+
 // ============================================================================
 // Historical Market Snapshots & Trends
 // ============================================================================
@@ -250,6 +292,13 @@ export interface LiveBookValidationResult {
 export type PricingMode = 'VWAP' | 'LIMIT';
 export type OpportunityKind = 'CYCLE' | 'SPREAD' | 'CROSS_BASE';
 
+export interface LeftoverItem {
+  item_id: string;
+  item_name: string;
+  short_name: string;
+  qty: number;
+}
+
 export interface OpportunityLeg {
   have_id: string;
   want_id: string;
@@ -257,14 +306,20 @@ export interface OpportunityLeg {
   want_name: string;
   have_category: ItemCategory;
   want_category: ItemCategory;
-  /** Effective want / have ratio used for this leg */
+  /** Effective want / have market ratio used for this leg */
   effective_ratio: number;
+  /** Exact integer "I Have" quantity entered in-game at optimal deployable size */
+  have_qty_int: number;
+  /** Exact integer "I Want" quantity entered in-game at optimal deployable size */
+  want_qty_int: number;
+  /** Exact integer unspent change kept in stash from incoming balance */
+  leftover_have_int: number;
   /** Underlying hourly VWAP ratio (want / have) */
   hourly_vwap_ratio: number;
   /** Hourly min/max ratio bounds (want / have) */
   hourly_min_ratio: number;
   hourly_max_ratio: number;
-  /** Hourly volume of this pair in Divine equivalents */
+  /** Hourly volume of this pair in anchor currency equivalents */
   hourly_volume_div: number;
   /** Pricing source used for this leg */
   source: 'LIVE' | 'HOURLY';
@@ -292,14 +347,18 @@ export interface Opportunity {
   kind: OpportunityKind;
   league: string;
   pricing_mode: PricingMode;
+  /** Starting/ending currency metadata ID for this cycle */
+  anchor_currency_id: string;
+  /** Short display ticker for the starting currency (e.g. Div, Chaos, Ex) */
+  anchor_short_name: string;
   /** Sequence of item IDs, e.g. [Div, Annul, Chaos, PerfEx, Div] */
   path: string[];
   path_names: string[];
   steps: number;
   legs: OpportunityLeg[];
-  /** Gross cycle multiplier (e.g. 1.084 = +8.4%) */
+  /** Realized integer cycle multiplier (end_anchor_int / deployable_div) */
   gross_multiplier: number;
-  /** Gross ROI percentage */
+  /** Realized integer ROI percentage */
   roi_pct: number;
   /** Required hurdle ROI percentage (based on per_hop_hurdle_pct) */
   hurdle_pct: number;
@@ -307,12 +366,18 @@ export interface Opportunity {
   net_edge_pct: number;
   /** Profit % divided by step count */
   profit_per_hop_pct: number;
-  /** Realistic deployable Divine capital clamped by bottleneck volume & budget */
+  /** Optimal whole-integer starting capital deployed (in anchor currency units) */
   deployable_div: number;
-  /** Minimum hourly leg volume in Divine equivalents across the cycle */
+  /** Exact whole-integer starting currency returned at the end of the cycle */
+  end_anchor_int: number;
+  /** Minimum hourly leg volume in anchor currency equivalents across the cycle */
   bottleneck_volume_div: number;
-  /** Estimated net profit in Divines at deployable_div */
+  /** Strict whole-integer net profit in anchor currency (end_anchor_int - deployable_div) */
   est_net_profit_div: number;
+  /** Estimated net profit converted to Divine Orb equivalents (for alert thresholds) */
+  est_net_profit_true_div: number;
+  /** Bonus leftover intermediate items kept in stash (not counted in profit or ROI) */
+  leftover_items: LeftoverItem[];
   /** Multi-hour persistence (e.g. profitable in 4 out of last 6 hours) */
   persistence_hits: number;
   persistence_window: number;
@@ -359,6 +424,26 @@ export interface SolverStats {
   cross_base_count: number;
   solve_ms: number;
   computed_at: number;
+}
+
+export type PollerRunStatus = 'idle' | 'polling' | 'ok' | 'waiting' | 'error';
+
+export interface PollerStatus {
+  status: PollerRunStatus;
+  /** Unix timestamp (seconds) of the last poll attempt */
+  last_poll_at: number | null;
+  /** Unix timestamp (seconds) of the last successful poll */
+  last_success_at: number | null;
+  /** Latest hourly bucket timestamp (seconds) ingested by the poller */
+  last_ingested_hour_ts: number | null;
+  /** Market count ingested in the last successful hour */
+  last_market_count: number | null;
+  /** Last error message if the last poll failed */
+  last_error: string | null;
+  /** Number of consecutive failed poll attempts */
+  consecutive_failures: number;
+  /** Unix timestamp (seconds) of the next scheduled poll */
+  next_poll_at: number | null;
 }
 
 export interface SolverResult {
@@ -467,6 +552,13 @@ export type WsServerMessage =
         claims: FlipClaim[];
         available_leagues: string[];
         leagues: LeagueInfo[];
+        poller: PollerStatus;
+      };
+    }
+  | {
+      type: 'poller_updated';
+      payload: {
+        poller: PollerStatus;
       };
     }
   | {

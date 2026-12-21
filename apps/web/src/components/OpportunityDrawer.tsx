@@ -1,5 +1,12 @@
-import { useEffect, useState } from 'react';
-import { getGoldFeePerUnit, walkOrderBook, type FlipClaim, type Opportunity } from '@poe2-scanner/shared';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  findMinProfitableIntegerStart,
+  getItemMetadata,
+  simulateIntegerCycle,
+  type FlipClaim,
+  type IntegerLegSpec,
+  type Opportunity,
+} from '@poe2-scanner/shared';
 import {
   AlertTriangle,
   ArrowRight,
@@ -19,6 +26,7 @@ import {
   formatCountdown,
   formatDiv,
   formatGold,
+  formatInt,
   formatPct,
   formatRatio,
 } from '../lib/format';
@@ -43,105 +51,72 @@ export function OpportunityDrawer({
   onRejectBook,
 }: OpportunityDrawerProps) {
   const [rejectingKey, setRejectingKey] = useState<string | null>(null);
-  const [tradeSizeDiv, setTradeSizeDiv] = useState<number>(opportunity?.deployable_div ?? 10);
+  const [tradeSizeInt, setTradeSizeInt] = useState<number>(
+    Math.max(1, Math.round(opportunity?.deployable_div ?? 10)),
+  );
 
   useEffect(() => {
     if (opportunity) {
-      setTradeSizeDiv(Math.ceil(opportunity.deployable_div * 100 - 1e-9) / 100);
+      setTradeSizeInt(Math.max(1, Math.round(opportunity.deployable_div)));
     }
-  }, [opportunity?.id]);
+  }, [opportunity?.id, opportunity?.deployable_div]);
+
+  const legSpecs: IntegerLegSpec[] = useMemo(() => {
+    if (!opportunity) return [];
+    return opportunity.legs.map((leg) => ({
+      haveId: leg.have_id,
+      wantId: leg.want_id,
+      rate: leg.effective_ratio,
+      liveTiers: leg.live_book?.tiers,
+    }));
+  }, [opportunity]);
+
+  const minProfitableStart = useMemo(() => {
+    if (!opportunity || legSpecs.length === 0) return null;
+    const searchLimit = Math.max(10_000, Math.round(opportunity.deployable_div) * 4);
+    return findMinProfitableIntegerStart(legSpecs, searchLimit, opportunity.pricing_mode);
+  }, [opportunity, legSpecs]);
 
   if (!opportunity) return null;
 
-  const simSteps = (() => {
-    const startDiv = Math.max(0, Number.isFinite(tradeSizeDiv) ? tradeSizeDiv : 0);
-    let runningHave = startDiv;
-    let totalGold = 0;
-    let cumRate = 1;
-    let minStartDiv = 1;
+  const anchorUnit =
+    opportunity.anchor_short_name ||
+    getItemMetadata(opportunity.anchor_currency_id || opportunity.path[0]).shortName;
+  const optimalSizeInt = Math.max(1, Math.round(opportunity.deployable_div));
 
-    const steps = opportunity.legs.map((leg, idx) => {
-      const live = leg.live_book;
-      let rate = leg.effective_ratio;
-      let fillablePct = 100;
-      let instruction =
-        opportunity.pricing_mode === 'LIMIT'
-          ? 'Place Resting Limit Order'
-          : 'Market / Instant Fill (Hourly Est.)';
+  const sim = simulateIntegerCycle(legSpecs, tradeSizeInt, opportunity.pricing_mode);
+  const simSteps = sim.steps.map((step, idx) => {
+    const leg = opportunity.legs[idx];
+    let instruction =
+      opportunity.pricing_mode === 'LIMIT'
+        ? 'Place Resting Limit Order'
+        : 'Market / Instant Fill (Hourly Est.)';
 
-      if (live) {
-        const dynamicWalk = walkOrderBook(live.tiers, Math.max(1e-6, runningHave));
-        if (opportunity.pricing_mode === 'VWAP' && dynamicWalk.instant_sweep_ratio > 0) {
-          rate = dynamicWalk.instant_sweep_ratio;
-          fillablePct = dynamicWalk.sweep_fillable_pct;
-          instruction =
-            fillablePct >= 99.9
-              ? `Instant Sweep (${dynamicWalk.tiers_consumed} live tier${dynamicWalk.tiers_consumed === 1 ? '' : 's'})`
-              : `Partial Live Depth (${fillablePct.toFixed(0)}% instant, rest limit)`;
-        } else if (opportunity.pricing_mode === 'LIMIT' && dynamicWalk.recommended_undercut_ratio > 0) {
-          rate = dynamicWalk.recommended_undercut_ratio;
-          instruction = `Undercut Live Wall (+${dynamicWalk.undercut_edge_pct.toFixed(2)}% vs sweep)`;
-        }
+    if (leg.live_book && step.walk) {
+      if (opportunity.pricing_mode === 'VWAP') {
+        instruction =
+          step.fillablePct >= 99.9
+            ? `Instant Sweep (${step.walk.tiers_consumed} live tier${step.walk.tiers_consumed === 1 ? '' : 's'})`
+            : `Partial Live Depth (${step.fillablePct.toFixed(0)}% instant, rest limit)`;
+      } else {
+        instruction = `Undercut Live Wall (+${step.walk.undercut_edge_pct.toFixed(2)}% vs sweep)`;
       }
+    }
 
-      const haveQty = runningHave;
-      const wantQty = haveQty * rate;
-      const isSubUnitHave = haveQty < 1 - 1e-9;
-      const isSubUnitWant = wantQty < 1 - 1e-9;
-
-      cumRate *= rate;
-      if (Number.isFinite(cumRate) && cumRate > 0) {
-        minStartDiv = Math.max(minStartDiv, 1 / cumRate);
-      }
-
-      const gold = Math.round(wantQty * getGoldFeePerUnit(leg.want_id));
-      totalGold += gold;
-      runningHave = wantQty;
-
-      return {
-        step: idx + 1,
-        haveId: leg.have_id,
-        wantId: leg.want_id,
-        haveName: leg.have_name,
-        wantName: leg.want_name,
-        haveQty,
-        wantQty,
-        isSubUnitHave,
-        isSubUnitWant,
-        rate,
-        gold,
-        source: leg.source,
-        fillablePct,
-        instruction,
-      };
-    });
-
-    const firstSubUnitStep = steps.find((s) => s.isSubUnitHave || s.isSubUnitWant);
-    const firstSubUnit = firstSubUnitStep
-      ? firstSubUnitStep.isSubUnitHave
-        ? { step: firstSubUnitStep.step, itemName: firstSubUnitStep.haveName, qty: firstSubUnitStep.haveQty }
-        : { step: firstSubUnitStep.step, itemName: firstSubUnitStep.wantName, qty: firstSubUnitStep.wantQty }
-      : null;
-
-    const hasSubUnit =
-      startDiv < 1 - 1e-9 || steps.some((s) => s.isSubUnitHave || s.isSubUnitWant);
-    const minExecutableDiv = Math.ceil(minStartDiv - 1e-9);
-    const endDiv = runningHave;
-    const profitDiv = hasSubUnit ? 0 : endDiv - startDiv;
-    const roiPct = hasSubUnit || startDiv <= 0 ? 0 : (profitDiv / startDiv) * 100;
     return {
-      steps,
-      startDiv,
-      endDiv,
-      profitDiv,
-      roiPct,
-      totalGold,
-      hasSubUnit,
-      minStartDiv,
-      minExecutableDiv,
-      firstSubUnit,
+      ...step,
+      source: leg.source,
+      instruction,
+      haveShortName: getItemMetadata(step.haveId).shortName,
     };
-  })();
+  });
+
+  const failedStepObj = sim.failedStep != null ? simSteps[sim.failedStep - 1] ?? null : null;
+  const isRoundingZeroProfit = sim.executable && sim.profitInt <= 0;
+  const suggestedJumpSize =
+    minProfitableStart != null && minProfitableStart <= optimalSizeInt
+      ? minProfitableStart
+      : optimalSizeInt;
 
   const activeClaim = claim && claim.expires_at > nowSec ? claim : null;
   const claimedByMe = activeClaim?.claimed_by === currentUser;
@@ -223,7 +198,7 @@ export function OpportunityDrawer({
           <div className="rounded border border-zinc-800 bg-zinc-950 p-2">
             <div className="text-[10px] text-zinc-400 uppercase">Est. Profit</div>
             <div className="mt-0.5 font-mono text-sm font-bold text-amber-300">
-              +{formatDiv(opportunity.est_net_profit_div)} Div
+              +{formatInt(opportunity.est_net_profit_div)} {anchorUnit}
             </div>
           </div>
           <div className="rounded border border-zinc-800 bg-zinc-950 p-2">
@@ -236,12 +211,12 @@ export function OpportunityDrawer({
             </div>
           </div>
           <div className="rounded border border-zinc-800 bg-zinc-950 p-2">
-            <div className="text-[10px] text-zinc-400 uppercase">Trade Cap</div>
+            <div className="text-[10px] text-zinc-400 uppercase">Optimal Size</div>
             <div className="mt-0.5 font-mono text-sm font-bold text-zinc-100">
-              {formatDiv(opportunity.deployable_div)} Div
+              {formatInt(opportunity.deployable_div)} {anchorUnit}
             </div>
             <div className="text-[10px] text-zinc-500">
-              Min leg {formatDiv(opportunity.bottleneck_volume_div)} Div/h
+              Min leg {formatDiv(opportunity.bottleneck_volume_div)} {anchorUnit}/h
             </div>
           </div>
           <div className="rounded border border-zinc-800 bg-zinc-950 p-2">
@@ -259,7 +234,7 @@ export function OpportunityDrawer({
             </div>
             <div className="text-[10px] text-zinc-500">
               {opportunity.net_div_per_10k_gold != null
-                ? `${formatDiv(opportunity.net_div_per_10k_gold)} Div / 10k`
+                ? `${formatDiv(opportunity.net_div_per_10k_gold)} ${anchorUnit} / 10k`
                 : '—'}
             </div>
           </div>
@@ -273,84 +248,133 @@ export function OpportunityDrawer({
               <div>
                 <h3 className="flex items-center gap-1.5 text-xs font-bold tracking-wide text-amber-300 uppercase">
                   <CheckCircle2 className="h-4 w-4" />
-                  Step-by-Step Currency Exchange Playbook
+                  Step-by-Step Currency Exchange Playbook (Whole Integers)
                 </h3>
                 <p className="text-[11px] text-zinc-400">
-                  Exact <strong className="text-zinc-200">I Have → I Want</strong> amounts to enter in-game
+                  Exact whole-integer <strong className="text-zinc-200">I Have → I Want</strong> amounts to enter in-game (zero decimals)
                 </p>
               </div>
-              <label className="inline-flex items-center gap-2 text-xs text-zinc-300">
-                <span>Trade Size (Div):</span>
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={tradeSizeDiv}
-                  onChange={(e) => setTradeSizeDiv(Math.max(0, Number(e.target.value) || 0))}
-                  className="w-20 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-right font-mono text-xs text-amber-300 focus:border-amber-500 focus:outline-none"
-                />
-              </label>
+              <div className="flex items-center gap-2">
+                {tradeSizeInt !== optimalSizeInt && (
+                  <button
+                    type="button"
+                    onClick={() => setTradeSizeInt(optimalSizeInt)}
+                    className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 font-mono text-[11px] font-semibold text-amber-300 hover:bg-amber-500/20"
+                  >
+                    Optimal ({formatInt(optimalSizeInt)})
+                  </button>
+                )}
+                <label className="inline-flex items-center gap-2 text-xs text-zinc-300">
+                  <span>Trade Size ({anchorUnit}):</span>
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    value={tradeSizeInt}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value);
+                      setTradeSizeInt(Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0);
+                    }}
+                    className="w-24 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-right font-mono text-xs text-amber-300 focus:border-amber-500 focus:outline-none"
+                  />
+                </label>
+              </div>
             </div>
 
-            {simSteps.hasSubUnit && (
+            {!sim.executable && (
               <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
                 <div className="flex items-center gap-2">
                   <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
                   <span>
-                    Cannot execute: {simSteps.firstSubUnit
-                      ? `Step ${simSteps.firstSubUnit.step} trades ${formatRatio(simSteps.firstSubUnit.qty)} ${simSteps.firstSubUnit.itemName} (< 1 item).`
-                      : 'Trade size must be at least 1 full unit on every step.'}{' '}
-                    Need at least{' '}
-                    <strong className="font-mono text-rose-100">
-                      {formatDiv(simSteps.minExecutableDiv)} Div
-                    </strong>
-                    .
+                    Cannot execute:{' '}
+                    {failedStepObj
+                      ? `Step ${failedStepObj.step} receives ${formatRatio(failedStepObj.rawWantQty)} ${failedStepObj.wantName} (< 1 whole item).`
+                      : `Trade size must be at least 1 whole ${anchorUnit}.`}
                   </span>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setTradeSizeDiv(simSteps.minExecutableDiv)}
+                  onClick={() => setTradeSizeInt(suggestedJumpSize)}
                   className="rounded border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-100 hover:bg-rose-500/30"
                 >
-                  Set to {simSteps.minExecutableDiv} Div
+                  Set to {formatInt(suggestedJumpSize)} {anchorUnit}
+                </button>
+              </div>
+            )}
+
+            {isRoundingZeroProfit && (
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                  <span>
+                    Integer rounding absorbs the profit at {formatInt(sim.actualStartInt)} {anchorUnit} (returns{' '}
+                    {formatInt(sim.endInt)} {anchorUnit} = {sim.profitInt >= 0 ? `+${sim.profitInt}` : sim.profitInt}{' '}
+                    {anchorUnit}).
+                    {minProfitableStart != null && (
+                      <>
+                        {' '}
+                        Need at least{' '}
+                        <strong className="font-mono text-amber-100">
+                          {formatInt(minProfitableStart)} {anchorUnit}
+                        </strong>{' '}
+                        for +1 whole {anchorUnit} profit.
+                      </>
+                    )}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTradeSizeInt(suggestedJumpSize)}
+                  className="rounded border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
+                >
+                  Set to {formatInt(suggestedJumpSize)} {anchorUnit}
                 </button>
               </div>
             )}
 
             <div className="space-y-1.5">
-              {simSteps.steps.map((s) => (
+              {simSteps.map((s) => (
                 <div
                   key={s.step}
                   className={`flex flex-wrap items-center justify-between gap-2 rounded border bg-zinc-950 px-3 py-2 text-xs ${
-                    s.isSubUnitHave || s.isSubUnitWant ? 'border-rose-500/45' : 'border-zinc-800'
+                    s.failed ? 'border-rose-500/45' : 'border-zinc-800'
                   }`}
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-zinc-800 font-mono text-[11px] font-bold text-amber-300">
                       {s.step}
                     </span>
-                    <span className="text-zinc-400">Put</span>
+                    <span className="text-zinc-400">I Have</span>
                     <CurrencyOrbBadge itemId={s.haveId} />
                     <span
                       className={`font-mono font-semibold ${
-                        s.isSubUnitHave ? 'text-rose-400' : 'text-zinc-100'
+                        s.failed ? 'text-rose-400' : 'text-zinc-100'
                       }`}
                     >
-                      {formatRatio(s.haveQty)} {s.haveName}
+                      {s.failed ? formatInt(s.incomingHaveInt) : formatInt(s.haveQtyInt)} {s.haveName}
                     </span>
                     <ArrowRight className="h-3.5 w-3.5 text-zinc-600" />
-                    <span className="text-zinc-400">Receive</span>
+                    <span className="text-zinc-400">I Want</span>
                     <CurrencyOrbBadge itemId={s.wantId} />
                     <span
                       className={`font-mono font-semibold ${
-                        s.isSubUnitWant ? 'text-rose-400' : 'text-emerald-300'
+                        s.failed ? 'text-rose-400' : 'text-emerald-300'
                       }`}
                     >
-                      {formatRatio(s.wantQty)} {s.wantName}
+                      {s.failed ? '0' : formatInt(s.wantQtyInt)} {s.wantName}
                     </span>
+                    {!s.failed && s.leftoverHaveInt > 0 && (
+                      <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                        {s.step === 1
+                          ? `${formatInt(s.leftoverHaveInt)} ${s.haveShortName} unspent`
+                          : `+${formatInt(s.leftoverHaveInt)} ${s.haveShortName} change`}
+                      </span>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                    <span className="font-mono text-zinc-300">1 : {formatRatio(s.rate)}</span>
+                    <span className="font-mono text-zinc-300" title={`Market rate 1 : ${formatRatio(s.marketRate)}`}>
+                      1 : {formatRatio(s.failed ? s.marketRate : s.realizedRate)}
+                    </span>
                     <span
                       className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
                         s.source === 'LIVE'
@@ -365,20 +389,51 @@ export function OpportunityDrawer({
               ))}
             </div>
 
-            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 pt-2 text-xs">
-              <span className="text-zinc-400">
-                Start <strong className="font-mono text-zinc-200">{formatDiv(simSteps.startDiv)} Div</strong> → End{' '}
-                <strong className="font-mono text-amber-300">{formatDiv(simSteps.endDiv)} Div</strong>
-              </span>
-              {simSteps.hasSubUnit ? (
-                <span className="font-mono font-semibold text-rose-400">
-                  Not executable (&lt; 1 item) · Est. Profit: 0.00 Div
+            <div className="mt-2.5 space-y-1 border-t border-zinc-800 pt-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-zinc-400">
+                  Deployed{' '}
+                  <strong className="font-mono text-zinc-200">
+                    {formatInt(sim.actualStartInt)} {anchorUnit}
+                  </strong>
+                  {sim.unspentStartInt > 0 && (
+                    <span className="text-zinc-500">
+                      {' '}
+                      ({formatInt(sim.unspentStartInt)} {anchorUnit} unspent)
+                    </span>
+                  )}{' '}
+                  → End{' '}
+                  <strong className="font-mono text-amber-300">
+                    {formatInt(sim.endInt)} {anchorUnit}
+                  </strong>
                 </span>
-              ) : (
-                <span className="font-mono font-semibold text-emerald-400">
-                  Est. Profit: +{formatDiv(simSteps.profitDiv)} Div ({formatPct(simSteps.roiPct, true)}) ·{' '}
-                  <span className="text-yellow-300">{formatGold(simSteps.totalGold)} Gold</span>
-                </span>
+                {!sim.executable ? (
+                  <span className="font-mono font-semibold text-rose-400">
+                    Not executable (&lt; 1 item) · Est. Profit: 0 {anchorUnit}
+                  </span>
+                ) : sim.profitInt <= 0 ? (
+                  <span className="font-mono font-semibold text-amber-400">
+                    Profit: {sim.profitInt >= 0 ? `+${formatInt(sim.profitInt)}` : formatInt(sim.profitInt)}{' '}
+                    {anchorUnit} ({formatPct(sim.roiPct, true)}) ·{' '}
+                    <span className="text-yellow-300">{formatGold(sim.totalGoldCost)} Gold</span>
+                  </span>
+                ) : (
+                  <span className="font-mono font-semibold text-emerald-400">
+                    Est. Profit: +{formatInt(sim.profitInt)} {anchorUnit} ({formatPct(sim.roiPct, true)}) ·{' '}
+                    <span className="text-yellow-300">{formatGold(sim.totalGoldCost)} Gold</span>
+                  </span>
+                )}
+              </div>
+
+              {sim.leftoverItems.length > 0 && (
+                <div className="text-[11px] text-zinc-400">
+                  Bonus leftover change kept in stash (not counted in ROI):{' '}
+                  <span className="font-mono text-zinc-200">
+                    {sim.leftoverItems
+                      .map((item) => `+${formatInt(item.qty)} ${item.short_name}`)
+                      .join(', ')}
+                  </span>
+                </div>
               )}
             </div>
           </div>
@@ -415,7 +470,7 @@ export function OpportunityDrawer({
                         </span>{' '}
                         · Vol:{' '}
                         <span className="font-mono text-zinc-200">
-                          {formatDiv(leg.hourly_volume_div)} Div/h
+                          {formatDiv(leg.hourly_volume_div)} {anchorUnit}/h
                         </span>{' '}
                         · Gold:{' '}
                         <span className="font-mono text-yellow-300">{formatGold(leg.estimated_gold)}</span>

@@ -6,6 +6,9 @@ import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   getItemMetadata,
+  parsePoe2ClipboardItem,
+  resolveModPoolForBase,
+  type CraftingSolveRequest,
   type LiveBookPushPayload,
   type ScannerConfig,
   type WsServerMessage,
@@ -13,6 +16,9 @@ import {
 import type { ScannerService } from '../state/scannerService.js';
 import { getFreshnessTtlSeconds } from '../engine/solver.js';
 import { resolveUserIdentity } from './identity.js';
+import { loadCraftingDb } from '../crafting/db.js';
+import { getLiveCraftingMarketRates } from '../crafting/pricing.js';
+import { solveCraftingRequest } from '../crafting/planner.js';
 
 export interface CreateAppOptions {
   service: ScannerService;
@@ -65,6 +71,7 @@ export async function createServerApp(opts: CreateAppOptions): Promise<{
       opportunities: service.getLatestResult().opportunities.length,
       active_live_books: stats.active_live_books,
       solve_ms: stats.solve_ms,
+      poller: service.getPollerStatus(),
     };
   });
 
@@ -87,6 +94,7 @@ export async function createServerApp(opts: CreateAppOptions): Promise<{
       claims: service.getActiveClaims(),
       available_leagues: service.getAvailableLeagues(),
       leagues: service.getLeaguesSummary(),
+      poller: service.getPollerStatus(),
     };
   });
 
@@ -308,6 +316,85 @@ export async function createServerApp(opts: CreateAppOptions): Promise<{
   });
 
   // --------------------------------------------------------------------------
+  // PoE 2 Step-by-Step Crafting Guide & Strategy Optimizer
+  // --------------------------------------------------------------------------
+
+  app.get('/api/crafting/catalog', async (_req, reply) => {
+    try {
+      const { db } = loadCraftingDb();
+      return {
+        version: db.version,
+        league: service.getResolvedLeague(),
+        dataLeague: db.league,
+        syncedAt: db.syncedAt,
+        weightModelNote: db.weightModelNote,
+        itemClasses: db.itemClasses,
+        baseItems: db.baseItems,
+      };
+    } catch (err) {
+      return reply.code(503).send({
+        error: err instanceof Error ? err.message : 'Crafting database unavailable',
+      });
+    }
+  });
+
+  app.get<{ Querystring: { baseId?: string; ilvl?: string } }>(
+    '/api/crafting/mods',
+    async (req, reply) => {
+      const baseId = req.query.baseId?.trim();
+      if (!baseId) {
+        return reply.code(400).send({ error: 'Missing required baseId query parameter' });
+      }
+      const { db, baseById } = loadCraftingDb();
+      const baseItem = baseById.get(baseId);
+      if (!baseItem) {
+        return reply.code(404).send({ error: `Base item not found: ${baseId}` });
+      }
+      const rawIlvl = Number(req.query.ilvl ?? 82);
+      const itemLevel = Number.isFinite(rawIlvl) ? Math.max(1, Math.min(100, Math.floor(rawIlvl))) : 82;
+      const mods = resolveModPoolForBase(db, baseItem, itemLevel);
+      return {
+        baseItem,
+        itemLevel,
+        mods,
+      };
+    },
+  );
+
+  app.get('/api/crafting/prices', async (_req, reply) => {
+    try {
+      return getLiveCraftingMarketRates(service);
+    } catch (err) {
+      return reply.code(503).send({
+        error: err instanceof Error ? err.message : 'Unable to load crafting prices',
+      });
+    }
+  });
+
+  app.post<{ Body: { text?: string } }>('/api/crafting/parse-item', async (req, reply) => {
+    const text = String(req.body?.text ?? '');
+    if (!text.trim()) {
+      return reply.code(400).send({ error: 'Clipboard item text is required' });
+    }
+    const { db } = loadCraftingDb();
+    return parsePoe2ClipboardItem(text, db);
+  });
+
+  app.post<{ Body: CraftingSolveRequest }>('/api/crafting/solve', async (req, reply) => {
+    try {
+      const body = req.body;
+      if (!body || !body.baseItemId) {
+        return reply.code(400).send({ error: 'baseItemId and targets are required' });
+      }
+      return solveCraftingRequest(service, body);
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : 'Failed to solve crafting strategy',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
   // Serve Built React Dashboard (Single-Port Tailscale Monolith)
   // --------------------------------------------------------------------------
 
@@ -361,6 +448,7 @@ export async function createServerApp(opts: CreateAppOptions): Promise<{
         claims: service.getActiveClaims(),
         available_leagues: service.getAvailableLeagues(),
         leagues: service.getLeaguesSummary(),
+        poller: service.getPollerStatus(),
       },
     };
     ws.send(JSON.stringify(snapshot));
@@ -388,6 +476,9 @@ export async function createServerApp(opts: CreateAppOptions): Promise<{
   });
   service.on('book_pushed', (payload) => {
     broadcast({ type: 'book_pushed', payload });
+  });
+  service.on('poller_updated', (payload) => {
+    broadcast({ type: 'poller_updated', payload });
   });
 
   app.addHook('onClose', async () => {

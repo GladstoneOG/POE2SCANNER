@@ -4,6 +4,7 @@ import {
   type FlipClaim,
   type LeagueInfo,
   type LiveOrderBook,
+  type PollerStatus,
   type ScannerConfig,
   type SolverResult,
   type WsServerMessage,
@@ -19,6 +20,7 @@ export interface ScannerStreamState {
   claims: FlipClaim[];
   availableLeagues: string[];
   leagues: LeagueInfo[];
+  poller: PollerStatus | null;
   lastEventBanner: string | null;
   nowSec: number;
 }
@@ -32,6 +34,7 @@ export function useScannerStream(): ScannerStreamState {
   const [claims, setClaims] = useState<FlipClaim[]>([]);
   const [availableLeagues, setAvailableLeagues] = useState<string[]>([]);
   const [leagues, setLeagues] = useState<LeagueInfo[]>([]);
+  const [poller, setPoller] = useState<PollerStatus | null>(null);
   const [lastEventBanner, setLastEventBanner] = useState<string | null>(null);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const bannerTimer = useRef<number | null>(null);
@@ -68,6 +71,7 @@ export function useScannerStream(): ScannerStreamState {
         setClaims(data.claims);
         setAvailableLeagues(data.available_leagues);
         setLeagues(data.leagues ?? []);
+        if (data.poller) setPoller(data.poller);
         setLoading(false);
       })
       .catch(() => {
@@ -101,7 +105,10 @@ export function useScannerStream(): ScannerStreamState {
             setClaims(msg.payload.claims);
             setAvailableLeagues(msg.payload.available_leagues);
             setLeagues(msg.payload.leagues ?? []);
+            if (msg.payload.poller) setPoller(msg.payload.poller);
             setLoading(false);
+          } else if (msg.type === 'poller_updated') {
+            setPoller(msg.payload.poller);
           } else if (msg.type === 'opportunities_updated') {
             setResult(msg.payload.result);
             setLiveBooks(msg.payload.live_books);
@@ -171,6 +178,7 @@ export function useScannerStream(): ScannerStreamState {
     claims,
     availableLeagues,
     leagues,
+    poller,
     lastEventBanner,
     nowSec,
   };

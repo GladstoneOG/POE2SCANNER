@@ -7,6 +7,11 @@ import {
   getGoldFeePerUnit,
   isCurrencyExchangeEligible,
   computeDivPer10kGold,
+  simulateIntegerCycle,
+  findOptimalIntegerStart,
+  findMinProfitableIntegerStart,
+  ANCHOR_CURRENCY_OPTIONS,
+  getAnchorCurrencyOption,
   ITEM_IDS,
 } from './index.js';
 
@@ -91,5 +96,63 @@ describe('packages/shared orderBook math', () => {
   it('computes Gold fee lookup and Div per 10k Gold', () => {
     assert.equal(getGoldFeePerUnit(ITEM_IDS.DIVINE), 800);
     assert.equal(computeDivPer10kGold(2.5, 25_000), 1.0);
+  });
+
+  it('simulates strict integer I Have / I Want orders and trims overpayment into leftover change', () => {
+    // 1 Div = 50 Chaos, 1 Chaos = 1/48.5 Div -> 7 Div -> 350 Chaos -> 7 Div (340 Chaos used, 10 Chaos change)
+    const legs = [
+      { haveId: ITEM_IDS.DIVINE, wantId: ITEM_IDS.CHAOS, rate: 50 },
+      { haveId: ITEM_IDS.CHAOS, wantId: ITEM_IDS.DIVINE, rate: 1 / 48.5 },
+    ];
+    const sim7 = simulateIntegerCycle(legs, 7, 'VWAP');
+    assert.equal(sim7.executable, true);
+    assert.equal(sim7.actualStartInt, 7);
+    assert.equal(sim7.steps[0].haveQtyInt, 7);
+    assert.equal(sim7.steps[0].wantQtyInt, 350);
+    assert.equal(sim7.steps[1].wantQtyInt, 7);
+    assert.equal(sim7.steps[1].haveQtyInt, 340); // ceil(7 * 48.5) = 340, NOT 350!
+    assert.equal(sim7.steps[1].leftoverHaveInt, 10);
+    assert.equal(sim7.endInt, 7);
+    assert.equal(sim7.profitInt, 0); // Strict whole-Div profit is 0!
+    assert.equal(sim7.leftoverItems.length, 1);
+    assert.equal(sim7.leftoverItems[0].qty, 10);
+    assert.equal(sim7.leftoverItems[0].item_id, ITEM_IDS.CHAOS);
+
+    // At 33 Div: 33 * 50 = 1650 Chaos; floor(1650 / 48.5) = 34 Div -> +1 whole Div profit!
+    const minStart = findMinProfitableIntegerStart(legs, 100, 'VWAP');
+    assert.equal(minStart, 33);
+    const sim33 = simulateIntegerCycle(legs, 33, 'VWAP');
+    assert.equal(sim33.endInt, 34);
+    assert.equal(sim33.profitInt, 1);
+  });
+
+  it('finds non-monotonic integer sweet spots with minimal capital for maximum whole-unit profit', () => {
+    // Div -> Annul at 2.35, Annul -> Div at 0.45 (continuous +5.75%)
+    // Cap = 21 Div:
+    // - S=20 -> 47 Annul -> floor(21.15) = 21 Div (+1 Div, 5.0% ROI)
+    // - S=21 -> 49 Annul -> floor(22.05) = 22 Div (+1 Div, 4.76% ROI)
+    // Optimizer must prefer S=20 over S=21 (same +1 Div profit, less capital / higher ROI!)
+    const legs = [
+      { haveId: ITEM_IDS.DIVINE, wantId: ITEM_IDS.ANNUL, rate: 2.35 },
+      { haveId: ITEM_IDS.ANNUL, wantId: ITEM_IDS.DIVINE, rate: 0.45 },
+    ];
+    const opt = findOptimalIntegerStart(legs, 21, 'VWAP', 1.5, 0);
+    assert.ok(opt);
+    assert.equal(opt.actualStartInt, 20);
+    assert.equal(opt.endInt, 21);
+    assert.equal(opt.profitInt, 1);
+    assert.equal(opt.steps[0].haveQtyInt, 20);
+    assert.equal(opt.steps[0].wantQtyInt, 47);
+
+    // If cap is only 19 Div, no integer start produces >= +1 whole Div -> must return null
+    const none = findOptimalIntegerStart(legs, 19, 'VWAP', 1.5, 0);
+    assert.equal(none, null);
+  });
+
+  it('exposes anchor currency options for Divine, Chaos, and Exalted', () => {
+    assert.equal(ANCHOR_CURRENCY_OPTIONS.length, 3);
+    assert.equal(getAnchorCurrencyOption(ITEM_IDS.DIVINE).shortName, 'Div');
+    assert.equal(getAnchorCurrencyOption(ITEM_IDS.CHAOS).shortName, 'Chaos');
+    assert.equal(getAnchorCurrencyOption(ITEM_IDS.EXALTED).shortName, 'Ex');
   });
 });

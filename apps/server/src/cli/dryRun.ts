@@ -52,10 +52,11 @@ async function main() {
       ]
         .filter(Boolean)
         .join(', ');
+      const unit = opp.anchor_short_name;
       console.log(
         `${String(idx + 1).padStart(2)}. [${opp.pricing_mode}/${opp.kind}] ${opp.path_names.join(' -> ')} | ` +
-          `Net: +${opp.est_net_profit_div.toFixed(2)} Div (${opp.roi_pct.toFixed(1)}% ROI, ${opp.profit_per_hop_pct.toFixed(1)}%/hop) | ` +
-          `Cap: ${opp.deployable_div.toFixed(1)} Div | Persist: ${opp.persistence_hits}/${opp.persistence_window}h | ${flags}`,
+          `Net: +${Math.round(opp.est_net_profit_div).toLocaleString()} ${unit} (${opp.roi_pct.toFixed(1)}% ROI, ${opp.profit_per_hop_pct.toFixed(1)}%/hop) | ` +
+          `Cap: ${Math.round(opp.deployable_div).toLocaleString()} ${unit} | Persist: ${opp.persistence_hits}/${opp.persistence_window}h | ${flags}`,
       );
     });
   } finally {

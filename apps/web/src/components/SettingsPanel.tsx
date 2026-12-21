@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import {
   ALL_ITEM_CATEGORIES,
+  ANCHOR_CURRENCY_OPTIONS,
   DEFAULT_BRIDGE_CURRENCIES,
   ITEM_CATEGORY_LABELS,
   ITEM_IDS,
+  getAnchorCurrencyOption,
   getItemMetadata,
   type ClientInfo,
   type ItemCategory,
@@ -53,13 +55,31 @@ export function SettingsPanel({ config, leagues, onSaveConfig }: SettingsPanelPr
       .catch(() => {});
   }, []);
 
+  const anchorOpt = getAnchorCurrencyOption(draft.anchor_currency_id);
+  const anchorUnit = getItemMetadata(draft.anchor_currency_id).shortName;
+
+  const handleAnchorChange = (currencyId: string) => {
+    const nextOpt = getAnchorCurrencyOption(currencyId);
+    setDraft((prev) => ({
+      ...prev,
+      anchor_currency_id: nextOpt.id,
+      budget_div: nextOpt.defaultBudget,
+      bridge_currencies: prev.bridge_currencies.includes(nextOpt.id)
+        ? prev.bridge_currencies
+        : [...prev.bridge_currencies, nextOpt.id],
+    }));
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setError(null);
     setSavedNotice(null);
     try {
-      await onSaveConfig(draft);
+      await onSaveConfig({
+        ...draft,
+        budget_div: Math.max(1, Math.floor(draft.budget_div)),
+      });
       setSavedNotice('Saved to SQLite, re-solved, and broadcast live.');
       window.setTimeout(() => setSavedNotice(null), 4000);
     } catch (err) {
@@ -203,17 +223,42 @@ export function SettingsPanel({ config, leagues, onSaveConfig }: SettingsPanelPr
               </select>
             </label>
 
-            {numField('Bankroll Budget (Div)', 'budget_div', '1', 1, 100000, 'Max deployable Divine capital')}
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-zinc-300">Starting Currency (Anchor)</span>
+              <select
+                value={draft.anchor_currency_id}
+                onChange={(e) => handleAnchorChange(e.target.value)}
+                className="w-full rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-amber-500 focus:outline-none"
+              >
+                {ANCHOR_CURRENCY_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label} ({opt.shortName})
+                  </option>
+                ))}
+              </select>
+              <span className="block text-[10px] text-zinc-500">
+                All cycles start and end in this currency
+              </span>
+            </label>
+
+            {numField(
+              `Bankroll Budget (${anchorUnit})`,
+              'budget_div',
+              String(anchorOpt.budgetStep),
+              1,
+              1000000,
+              `Max whole-unit ${anchorOpt.label} capital`,
+            )}
             {numField('Max Hops (max_steps)', 'max_steps', '1', 2, 5, '2 to 5 steps (default 4)')}
             {numField('Per-Hop Hurdle (%)', 'per_hop_hurdle_pct', '0.1', 0, 20, 'Extra required ROI per hop past step 2')}
             {numField('Volume Alpha (0.01–1.0)', 'volume_alpha', '0.01', 0.01, 1, 'Max hourly market share (default 0.12)')}
-            {numField('Min Leg Volume (Div/h)', 'min_leg_volume_div', '1', 0, 10000, 'Drops illiquid hourly edges')}
-            {numField('Min ROI (%)', 'min_roi_pct', '0.5', 0, 500, 'Minimum gross ROI to surface')}
+            {numField('Min Leg Volume (Div/h)', 'min_leg_volume_div', '1', 0, 10000, 'Always measured in Divine eq./h to block dead markets')}
+            {numField('Min ROI (%)', 'min_roi_pct', '0.5', 0, 500, 'Minimum realized integer ROI to surface')}
 
             <label className="flex items-center justify-between rounded border border-zinc-800 bg-zinc-950 px-3 py-2">
               <div>
                 <span className="block text-xs font-medium text-zinc-200">Gold Efficiency Mode</span>
-                <span className="text-[10px] text-zinc-500">Show &amp; sort Div / 10k Gold</span>
+                <span className="text-[10px] text-zinc-500">Show &amp; sort {anchorUnit} / 10k Gold</span>
               </div>
               <input
                 type="checkbox"
@@ -238,7 +283,7 @@ export function SettingsPanel({ config, leagues, onSaveConfig }: SettingsPanelPr
             {numField('OCR Outlier Max Multiplier', 'ocr_outlier_max_multiplier', '0.5', 1.5, 20, 'Quarantine >3x off hourly VWAP')}
             {numField('Falling-Knife Threshold (%)', 'falling_knife_threshold_pct', '1', -80, -1, 'Default -8% over 12h–24h')}
             {numField('Spike Z-Score Threshold', 'spike_zscore_threshold', '0.1', 1, 10, '72h rolling stddev anomaly')}
-            {numField('Alert Min Profit (Div)', 'alert_min_profit_div', '0.5', 0, 1000)}
+            {numField('Alert Min Profit (Div eq.)', 'alert_min_profit_div', '0.5', 0, 1000, 'Measured in Divine Orb equivalents')}
             {numField('Alert Min ROI (%)', 'alert_min_roi_pct', '0.5', 0, 500)}
           </div>
         </div>

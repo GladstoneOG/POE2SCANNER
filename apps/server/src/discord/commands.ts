@@ -1,6 +1,7 @@
 import { EmbedBuilder, SlashCommandBuilder } from 'discord.js';
 import {
   ITEM_IDS,
+  getAnchorCurrencyOption,
   getItemMetadata,
   resolveItemIdsByQuery,
   type Opportunity,
@@ -14,6 +15,11 @@ import { computeDivPricesForHour } from '../engine/trends.js';
 const POE_GOLD_COLOR = 0xdfb86b;
 const LIVE_EMERALD_COLOR = 0x10b981;
 const INFO_SKY_COLOR = 0x38bdf8;
+
+function fmtInt(v: number): string {
+  if (!Number.isFinite(v)) return '—';
+  return Math.round(v).toLocaleString();
+}
 
 function fmtDiv(v: number): string {
   if (!Number.isFinite(v)) return '—';
@@ -44,14 +50,36 @@ export function buildSlashCommands() {
   return [
     new SlashCommandBuilder()
       .setName('budget')
-      .setDescription('Set the shared scanner bankroll budget in Divine Orbs')
+      .setDescription('Set the shared scanner bankroll budget in the active starting currency')
       .addNumberOption((opt) =>
         opt
           .setName('divs')
-          .setDescription('Bankroll budget in Divines (e.g. 50)')
+          .setDescription('Integer bankroll budget in active starting currency (e.g. 50)')
           .setMinValue(1)
-          .setMaxValue(100000)
+          .setMaxValue(1000000)
           .setRequired(true),
+      ),
+    new SlashCommandBuilder()
+      .setName('currency')
+      .setDescription('Switch the starting/ending anchor currency (Divine, Chaos, or Exalted)')
+      .addStringOption((opt) =>
+        opt
+          .setName('currency')
+          .setDescription('Starting currency for all routes')
+          .setRequired(true)
+          .addChoices(
+            { name: 'Divine Orb (Div)', value: ITEM_IDS.DIVINE },
+            { name: 'Chaos Orb (Chaos)', value: ITEM_IDS.CHAOS },
+            { name: 'Exalted Orb (Ex)', value: ITEM_IDS.EXALTED },
+          ),
+      )
+      .addIntegerOption((opt) =>
+        opt
+          .setName('budget')
+          .setDescription('Optional bankroll budget in the new starting currency')
+          .setMinValue(1)
+          .setMaxValue(1000000)
+          .setRequired(false),
       ),
     new SlashCommandBuilder()
       .setName('maxsteps')
@@ -106,13 +134,15 @@ export function buildOpportunityAlertEmbed(
   dashboardUrl: string,
 ): EmbedBuilder {
   const deepLink = buildOpportunityDeepLink(dashboardUrl, opp.id);
+  const unit = opp.anchor_short_name || getItemMetadata(opp.anchor_currency_id || ITEM_IDS.DIVINE).shortName;
   const titlePrefix = reason === 'ocr_push' ? '⚡ Live OCR Verified' : '📊 Hourly Opportunity';
   const legBadges = opp.legs
-    .map((l, i) =>
-      l.source === 'LIVE' && l.live_book
-        ? `L${i + 1}: **LIVE** (${l.live_book.submitted_by}) 1:${fmtRatio(l.effective_ratio)}`
-        : `L${i + 1}: HOURLY 1:${fmtRatio(l.effective_ratio)}`,
-    )
+    .map((l, i) => {
+      const qtyStr = `${fmtInt(l.have_qty_int)} ${getItemMetadata(l.have_id).shortName} → ${fmtInt(l.want_qty_int)} ${getItemMetadata(l.want_id).shortName}`;
+      return l.source === 'LIVE' && l.live_book
+        ? `L${i + 1}: **LIVE** (${l.live_book.submitted_by}) ${qtyStr} (1:${fmtRatio(l.effective_ratio)})`
+        : `L${i + 1}: HOURLY ${qtyStr} (1:${fmtRatio(l.effective_ratio)})`;
+    })
     .join('\n');
 
   const flags: string[] = [];
@@ -130,12 +160,12 @@ export function buildOpportunityAlertEmbed(
     .addFields(
       {
         name: 'Est. Profit / ROI',
-        value: `**+${fmtDiv(opp.est_net_profit_div)} Div** (${fmtPct(opp.roi_pct, true)} · ${fmtPct(opp.profit_per_hop_pct, true)}/hop)`,
+        value: `**+${fmtInt(opp.est_net_profit_div)} ${unit}** (${fmtPct(opp.roi_pct, true)} · ${fmtPct(opp.profit_per_hop_pct, true)}/hop)`,
         inline: true,
       },
       {
         name: 'Deployable Cap',
-        value: `${fmtDiv(opp.deployable_div)} Div (Bottleneck ${fmtDiv(opp.bottleneck_volume_div)} Div/h)`,
+        value: `${fmtInt(opp.deployable_div)} ${unit} → ${fmtInt(opp.end_anchor_int)} ${unit} (Min leg ${fmtDiv(opp.bottleneck_volume_div)} ${unit}/h)`,
         inline: true,
       },
       {
@@ -154,7 +184,7 @@ export function buildOpportunityAlertEmbed(
   if (opp.net_div_per_10k_gold != null) {
     embed.addFields({
       name: 'Gold Efficiency',
-      value: `${fmtDiv(opp.net_div_per_10k_gold)} Div / 10k Gold (${opp.total_gold_cost.toLocaleString()} Gold total)`,
+      value: `${fmtDiv(opp.net_div_per_10k_gold)} ${unit} / 10k Gold (${opp.total_gold_cost.toLocaleString()} Gold total)`,
       inline: false,
     });
   }
@@ -176,18 +206,20 @@ export function buildTopScanEmbed(
   config: ScannerConfig,
   dashboardUrl: string,
 ): EmbedBuilder {
+  const anchorUnit = getItemMetadata(config.anchor_currency_id).shortName;
   const top5 = result.opportunities.slice(0, 5);
   const lines = top5.map((opp, idx) => {
+    const unit = opp.anchor_short_name || anchorUnit;
     const liveTag = opp.has_live_override ? `🟢 LIVE(${opp.live_leg_count}/${opp.steps})` : '🕒 HOURLY';
     const goldTag =
       config.gold_efficiency_enabled && opp.net_div_per_10k_gold != null
-        ? ` · ${fmtDiv(opp.net_div_per_10k_gold)} Div/10kG`
+        ? ` · ${fmtDiv(opp.net_div_per_10k_gold)} ${unit}/10kG`
         : '';
     const link = buildOpportunityDeepLink(dashboardUrl, opp.id);
     const route = link ? `[${opp.path_names.join(' → ')}](${link})` : opp.path_names.join(' → ');
     return (
       `**${idx + 1}.** [${opp.pricing_mode}/${opp.kind}] ${route}\n` +
-      `↳ **+${fmtDiv(opp.est_net_profit_div)} Div** (${fmtPct(opp.roi_pct, true)}) · Cap ${fmtDiv(opp.deployable_div)}d · ${opp.persistence_hits}/${opp.persistence_window}h · ${liveTag}${goldTag}`
+      `↳ **+${fmtInt(opp.est_net_profit_div)} ${unit}** (${fmtPct(opp.roi_pct, true)}) · Cap ${fmtInt(opp.deployable_div)} ${unit} · ${opp.persistence_hits}/${opp.persistence_window}h · ${liveTag}${goldTag}`
     );
   });
 
@@ -196,7 +228,7 @@ export function buildTopScanEmbed(
     .setTitle(`Top 5 Opportunities — ${result.stats.league}`)
     .setDescription(lines.length > 0 ? lines.join('\n\n') : 'No opportunities above current thresholds.')
     .setFooter({
-      text: `Budget ${config.budget_div} Div · MaxHops ${config.max_steps} · ${result.stats.node_count} items · ${result.stats.solve_ms}ms`,
+      text: `Budget ${fmtInt(config.budget_div)} ${anchorUnit} · MaxHops ${config.max_steps} · ${result.stats.node_count} items · ${result.stats.solve_ms}ms`,
     })
     .setTimestamp(new Date(result.stats.computed_at * 1000));
 
@@ -261,7 +293,8 @@ export function buildPairAnalysisEmbed(
     const divPrices = computeDivPricesForHour(rows, anchorId, bridgeSet);
     const divVal = divPrices.get(target.id);
     if (divVal !== undefined) {
-      spreadLines.push(`Ref Valuation: **1 ${target.shortName} = ${fmtRatio(divVal)} Div**`);
+      const anchorShort = getItemMetadata(anchorId).shortName;
+      spreadLines.push(`Ref Valuation: **1 ${target.shortName} = ${fmtRatio(divVal)} ${anchorShort}**`);
     }
     for (const r of rows) {
       if (r.volume_a <= 0 || r.volume_b <= 0) continue;
@@ -327,7 +360,8 @@ export function buildPairAnalysisEmbed(
           .map((o) => {
             const link = buildOpportunityDeepLink(dashboardUrl, o.id);
             const pathStr = link ? `[${o.path_names.join(' → ')}](${link})` : o.path_names.join(' → ');
-            return `• [${o.pricing_mode}/${o.kind}] ${pathStr}: **+${fmtDiv(o.est_net_profit_div)} Div** (${fmtPct(o.roi_pct, true)})`;
+            const unit = o.anchor_short_name || getItemMetadata(o.anchor_currency_id || anchorId).shortName;
+            return `• [${o.pricing_mode}/${o.kind}] ${pathStr}: **+${fmtInt(o.est_net_profit_div)} ${unit}** (${fmtPct(o.roi_pct, true)})`;
           })
           .join('\n')
       : 'No active profitable routes currently include this item.';
@@ -376,13 +410,39 @@ export function executeSlashCommand(
 ): SlashCommandExecutionResult {
   switch (commandName) {
     case 'budget': {
-      const divs = Number(options.divs);
-      if (!Number.isFinite(divs) || divs < 1) {
-        return { content: 'Please provide a valid Divine budget (`>= 1`).' };
+      const amount = Math.floor(Number(options.divs));
+      if (!Number.isFinite(amount) || amount < 1) {
+        return { content: 'Please provide a valid whole-integer budget (`>= 1`).' };
       }
-      const { config, result } = service.updateConfig({ budget_div: divs }, `discord:${userLabel}`);
+      const { config, result } = service.updateConfig({ budget_div: amount }, `discord:${userLabel}`);
+      const unit = getItemMetadata(config.anchor_currency_id).shortName;
       return {
-        content: `Updated bankroll budget to **${config.budget_div} Div** (re-solved ${result.opportunities.length} opportunities in ${result.stats.solve_ms}ms and pushed to web dashboards).`,
+        content: `Updated bankroll budget to **${fmtInt(config.budget_div)} ${unit}** (re-solved ${result.opportunities.length} opportunities in ${result.stats.solve_ms}ms and pushed to web dashboards).`,
+      };
+    }
+
+    case 'currency': {
+      const currencyId = String(options.currency ?? '').trim();
+      const opt = getAnchorCurrencyOption(currencyId);
+      if (opt.id !== currencyId) {
+        return { content: 'Please pick one of Divine Orb, Chaos Orb, or Exalted Orb.' };
+      }
+      const curCfg = service.getConfig();
+      const budgetOpt = options.budget != null ? Math.floor(Number(options.budget)) : opt.defaultBudget;
+      const nextBudget = Number.isFinite(budgetOpt) && budgetOpt >= 1 ? budgetOpt : opt.defaultBudget;
+      const nextBridges = curCfg.bridge_currencies.includes(opt.id)
+        ? curCfg.bridge_currencies
+        : [...curCfg.bridge_currencies, opt.id];
+      const { config, result } = service.updateConfig(
+        {
+          anchor_currency_id: opt.id,
+          budget_div: nextBudget,
+          bridge_currencies: nextBridges,
+        },
+        `discord:${userLabel}`,
+      );
+      return {
+        content: `Switched starting currency to **${opt.label}** with budget **${fmtInt(config.budget_div)} ${opt.shortName}** (re-solved ${result.opportunities.length} opportunities in ${result.stats.solve_ms}ms and pushed to web dashboards).`,
       };
     }
 

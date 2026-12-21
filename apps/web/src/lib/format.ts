@@ -1,3 +1,13 @@
+export function formatInt(val: number): string {
+  if (!Number.isFinite(val)) return '—';
+  return Math.round(val).toLocaleString();
+}
+
+export function formatPreset(val: number): string {
+  if (val >= 1000 && val % 1000 === 0) return `${val / 1000}k`;
+  return String(val);
+}
+
 export function formatDiv(val: number): string {
   if (!Number.isFinite(val)) return '—';
   if (Math.abs(val) >= 1000) return `${(val / 1000).toFixed(1)}k`;
@@ -46,4 +56,28 @@ export function formatAge(seconds: number): string {
   if (m < 60) return `${m}m ago`;
   const h = Math.floor(m / 60);
   return `${h}h ${m % 60}m ago`;
+}
+
+const WIB_TIME_FMT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Jakarta',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+const WIB_DATETIME_FMT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Jakarta',
+  day: '2-digit',
+  month: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+export function formatWibTime(unixSeconds: number): string {
+  return `${WIB_TIME_FMT.format(new Date(unixSeconds * 1000))} WIB`;
+}
+
+export function formatWibDateTime(unixSeconds: number): string {
+  return `${WIB_DATETIME_FMT.format(new Date(unixSeconds * 1000))} WIB`;
 }

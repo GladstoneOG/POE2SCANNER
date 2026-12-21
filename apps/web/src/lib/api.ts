@@ -1,10 +1,18 @@
 import type {
   ClientInfo,
+  CraftingBaseItem,
+  CraftingItemClass,
+  CraftingMarketRates,
+  CraftingSolveRequest,
+  CraftingSolveResponse,
   FlipClaim,
   HistoryPoint,
   ItemMetadata,
   LeagueInfo,
   LiveOrderBook,
+  ParsedPoe2Item,
+  PollerStatus,
+  ResolvedModGroup,
   ScannerConfig,
   SolverResult,
   UserIdentity,
@@ -71,6 +79,7 @@ export async function fetchOpportunities(): Promise<{
   claims: FlipClaim[];
   available_leagues: string[];
   leagues: LeagueInfo[];
+  poller?: PollerStatus;
 }> {
   return jsonFetch('/api/opportunities');
 }
@@ -147,5 +156,55 @@ export async function toggleClientEnabled(
   return jsonFetch(`/api/clients/${id}`, {
     method: 'PATCH',
     body: JSON.stringify({ enabled }),
+  });
+}
+
+// ============================================================================
+// PoE 2 Crafting Guide API
+// ============================================================================
+
+export interface CraftingCatalogResponse {
+  version: string;
+  league: string;
+  dataLeague: string;
+  syncedAt: string;
+  weightModelNote: string;
+  itemClasses: CraftingItemClass[];
+  baseItems: CraftingBaseItem[];
+}
+
+export interface CraftingModsResponse {
+  baseItem: CraftingBaseItem;
+  itemLevel: number;
+  mods: ResolvedModGroup[];
+}
+
+export async function fetchCraftingCatalog(): Promise<CraftingCatalogResponse> {
+  return jsonFetch('/api/crafting/catalog');
+}
+
+export async function fetchCraftingMods(
+  baseId: string,
+  ilvl: number,
+): Promise<CraftingModsResponse> {
+  const params = new URLSearchParams({ baseId, ilvl: String(ilvl) });
+  return jsonFetch(`/api/crafting/mods?${params.toString()}`);
+}
+
+export async function fetchCraftingPrices(): Promise<CraftingMarketRates> {
+  return jsonFetch('/api/crafting/prices');
+}
+
+export async function parseCraftingItem(text: string): Promise<ParsedPoe2Item> {
+  return jsonFetch('/api/crafting/parse-item', {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  });
+}
+
+export async function solveCrafting(req: CraftingSolveRequest): Promise<CraftingSolveResponse> {
+  return jsonFetch('/api/crafting/solve', {
+    method: 'POST',
+    body: JSON.stringify(req),
   });
 }

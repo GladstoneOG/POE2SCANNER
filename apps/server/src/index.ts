@@ -64,10 +64,19 @@ async function main() {
     logger: false,
   });
 
-  const poller = new GggHourlyPoller(db, userAgent, (hourTs, count) => {
-    console.log(`[Server] Re-solving after new hourly bucket ${hourTs} (${count} markets)`);
-    service.recompute('hourly_poll', 'ggg-poller');
-  });
+  const poller = new GggHourlyPoller(
+    db,
+    userAgent,
+    (hourTs, count) => {
+      console.log(`[Server] Re-solving after new hourly bucket ${hourTs} (${count} markets)`);
+      service.recompute('hourly_poll', 'ggg-poller');
+    },
+    console,
+    (status) => {
+      service.setPollerStatus(status);
+    },
+  );
+  service.setPollerStatus(poller.getStatus());
   poller.start();
 
   const discordBot = new DiscordScannerBot({

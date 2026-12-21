@@ -1,4 +1,4 @@
-import type { GggExchangeResponse } from '@poe2-scanner/shared';
+import type { GggExchangeResponse, PollerStatus } from '@poe2-scanner/shared';
 import type { ScannerDb } from '../db/database.js';
 
 const GGG_BASE_URL = 'https://web.poecdn.com/api/currency-exchange/poe2';
@@ -183,21 +183,69 @@ export async function backfillHourlySnapshots(
   return { fetched, skipped, totalMarkets, latestHourTs };
 }
 
+const POLL_INTERVAL_MS = 30 * 60 * 1000; // Fixed 30-minute poll interval
+
 /**
- * Background hourly poller that wakes shortly after `:00` UTC, checks the next
- * `next_change_id` bucket once per hour (retrying politely every 2 min if the CDN
- * hasn't published the new bucket yet), inserts into SQLite, and triggers a callback.
+ * Background hourly poller that runs once every 30 minutes regardless of outcome
+ * (success, waiting for CDN, or error), inserts new buckets into SQLite, and triggers a callback.
  */
 export class GggHourlyPoller {
   private timer: NodeJS.Timeout | null = null;
   private stopped = false;
+  private status: PollerStatus;
 
   constructor(
     private readonly db: ScannerDb,
     private readonly userAgent: string,
     private readonly onNewHour: (hourTs: number, marketCount: number) => void,
     private readonly logger: { info: (msg: string) => void; warn: (msg: string) => void } = console,
-  ) {}
+    private readonly onStatusChange?: (status: PollerStatus) => void,
+  ) {
+    const parseNum = (val: string | null): number | null => {
+      if (!val) return null;
+      const n = Number(val);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
+    const savedStatus = this.db.getPollerState('last_poll_status');
+    const validStatus =
+      savedStatus === 'ok' || savedStatus === 'waiting' || savedStatus === 'error'
+        ? savedStatus
+        : 'idle';
+    this.status = {
+      status: validStatus,
+      last_poll_at: parseNum(this.db.getPollerState('last_poll_at')),
+      last_success_at: parseNum(this.db.getPollerState('last_success_at')),
+      last_ingested_hour_ts: parseNum(this.db.getPollerState('last_fetched_hour_ts')),
+      last_market_count: parseNum(this.db.getPollerState('last_market_count')),
+      last_error: this.db.getPollerState('last_poll_error') || null,
+      consecutive_failures: Number(this.db.getPollerState('consecutive_failures') ?? 0) || 0,
+      next_poll_at: null,
+    };
+  }
+
+  public getStatus(): PollerStatus {
+    return { ...this.status };
+  }
+
+  private emitStatus(patch: Partial<PollerStatus>): void {
+    this.status = { ...this.status, ...patch };
+    this.onStatusChange?.(this.getStatus());
+  }
+
+  private persistStatus(): void {
+    this.db.setPollerState('last_poll_status', this.status.status);
+    if (this.status.last_poll_at != null) {
+      this.db.setPollerState('last_poll_at', String(this.status.last_poll_at));
+    }
+    if (this.status.last_success_at != null) {
+      this.db.setPollerState('last_success_at', String(this.status.last_success_at));
+    }
+    if (this.status.last_market_count != null) {
+      this.db.setPollerState('last_market_count', String(this.status.last_market_count));
+    }
+    this.db.setPollerState('last_poll_error', this.status.last_error ?? '');
+    this.db.setPollerState('consecutive_failures', String(this.status.consecutive_failures));
+  }
 
   public start(): void {
     this.stopped = false;
@@ -210,11 +258,14 @@ export class GggHourlyPoller {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.emitStatus({ next_poll_at: null });
   }
 
   private scheduleNext(delayMs: number): void {
     if (this.stopped) return;
     if (this.timer) clearTimeout(this.timer);
+    const nextPollAt = Math.floor((Date.now() + delayMs) / 1000);
+    this.emitStatus({ next_poll_at: nextPollAt });
     this.timer = setTimeout(() => {
       void this.tick();
     }, delayMs);
@@ -232,6 +283,8 @@ export class GggHourlyPoller {
 
   private async tick(): Promise<void> {
     if (this.stopped) return;
+    const pollStartedAt = Math.floor(Date.now() / 1000);
+    this.emitStatus({ status: 'polling', last_poll_at: pollStartedAt, next_poll_at: null });
     try {
       let targetHour = this.getTargetHourTs();
       const maxHour = latestCompletedHourTs();
@@ -245,12 +298,19 @@ export class GggHourlyPoller {
           continue;
         }
 
-        const res = await fetchGggHour(targetHour, this.userAgent);
+        const res = await fetchGggHour(targetHour, this.userAgent, 1);
         if (!res.published) {
           this.logger.info(
-            `[Poller] Hour ${targetHour} not published yet on GGG CDN; retrying in 2m`,
+            `[Poller] Hour ${targetHour} not published yet on GGG CDN; next poll in 30m`,
           );
-          this.scheduleNext(2 * 60 * 1000);
+          this.emitStatus({
+            status: 'waiting',
+            last_poll_at: Math.floor(Date.now() / 1000),
+            last_error: null,
+            consecutive_failures: 0,
+          });
+          this.persistStatus();
+          this.scheduleNext(POLL_INTERVAL_MS);
           return;
         }
 
@@ -258,6 +318,18 @@ export class GggHourlyPoller {
         this.db.setPollerState('next_change_id', String(res.nextChangeId));
         this.db.setPollerState('last_fetched_hour_ts', String(targetHour));
         this.db.pruneOldSnapshots(30);
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        this.emitStatus({
+          status: 'ok',
+          last_poll_at: nowSec,
+          last_success_at: nowSec,
+          last_ingested_hour_ts: targetHour,
+          last_market_count: inserted,
+          last_error: null,
+          consecutive_failures: 0,
+        });
+        this.persistStatus();
 
         this.logger.info(
           `[Poller] Ingested hour ${targetHour} (${new Date(targetHour * 1000).toISOString()}): ${inserted} markets`,
@@ -271,17 +343,34 @@ export class GggHourlyPoller {
         }
       }
 
-      // Compute wait until next UTC hour + 90 seconds buffer
-      const nowMs = Date.now();
-      const nextHourStartMs = (currentUtcHourTs(nowMs) + 3600) * 1000;
-      const waitMs = Math.max(60_000, nextHourStartMs + 90_000 - nowMs);
-      if (fetchedAny) {
-        this.logger.info(`[Poller] Caught up. Next poll in ${Math.round(waitMs / 60000)}m`);
+      // Caught up cleanly
+      const doneSec = Math.floor(Date.now() / 1000);
+      if (!fetchedAny) {
+        this.emitStatus({
+          status: 'ok',
+          last_poll_at: doneSec,
+          last_success_at: doneSec,
+          last_error: null,
+          consecutive_failures: 0,
+        });
+        this.persistStatus();
       }
-      this.scheduleNext(waitMs);
+
+      if (fetchedAny) {
+        this.logger.info(`[Poller] Caught up. Next poll in 30m`);
+      }
+      this.scheduleNext(POLL_INTERVAL_MS);
     } catch (err) {
-      this.logger.warn(`[Poller] Poll error: ${err instanceof Error ? err.message : String(err)}`);
-      this.scheduleNext(5 * 60 * 1000);
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`[Poller] Poll error: ${msg}. Next poll in 30m`);
+      this.emitStatus({
+        status: 'error',
+        last_poll_at: Math.floor(Date.now() / 1000),
+        last_error: msg,
+        consecutive_failures: this.status.consecutive_failures + 1,
+      });
+      this.persistStatus();
+      this.scheduleNext(POLL_INTERVAL_MS);
     }
   }
 }

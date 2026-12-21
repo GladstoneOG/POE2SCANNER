@@ -1,7 +1,8 @@
 node_modules/
 dist/
 *.tsbuildinfo
-data/
+data/*
+!data/crafting-db.json
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

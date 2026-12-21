@@ -33,6 +33,7 @@ export function LiveCoveragePanel({
   onRejectBook,
 }: LiveCoveragePanelProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const anchorUnit = getItemMetadata(config.anchor_currency_id).shortName;
 
   const handleReject = async (b: LiveOrderBook) => {
     const k = `${b.have_id}|${b.want_id}`;
@@ -184,7 +185,9 @@ export function LiveCoveragePanel({
                   </div>
                   <div className="mt-0.5 text-[11px] text-zinc-400">
                     Used in <strong className="text-amber-300">{leg.opportunity_count}</strong> top routes · Vol{' '}
-                    <span className="font-mono">{formatDiv(leg.hourly_volume_div)} Div/h</span>
+                    <span className="font-mono">
+                      {formatDiv(leg.hourly_volume_div)} {anchorUnit}/h
+                    </span>
                     {leg.last_scanned_at && (
                       <span className="ml-2 text-zinc-500">
                         Last scanned {formatAge(Math.max(0, nowSec - leg.last_scanned_at))} by{' '}

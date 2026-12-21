@@ -1,10 +1,12 @@
 import {
+  ITEM_IDS,
   computeDivPer10kGold,
-  getGoldFeePerUnit,
+  findOptimalIntegerStart,
   getItemMetadata,
   isCurrencyExchangeEligible,
   walkOrderBook,
   type HourlySnapshotRow,
+  type IntegerLegSpec,
   type ItemCategory,
   type LiveOrderBook,
   type Opportunity,
@@ -27,7 +29,10 @@ interface GraphEdge {
   limit_ratio: number;
   min_ratio: number;
   max_ratio: number;
+  /** Hourly volume of this pair in active anchor currency units */
   hourly_volume_div: number;
+  /** Hourly volume of this pair in true Divine Orb equivalents */
+  hourly_volume_true_div: number;
   /** Whether this hourly edge had continuous resting stock on the receive (`to`) side */
   two_sided_hourly: boolean;
   /** Active fresh live order book for this directed edge, if any */
@@ -99,6 +104,16 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
   const enabledCategories = new Set<ItemCategory>(config.enabled_categories);
 
   const divPrices = computeDivPricesForHour(latestRows, config.anchor_currency_id, bridgeSet);
+  const trueDivBridgeSet = new Set(bridgeSet);
+  trueDivBridgeSet.add(ITEM_IDS.DIVINE);
+  const trueDivPrices =
+    config.anchor_currency_id === ITEM_IDS.DIVINE
+      ? divPrices
+      : computeDivPricesForHour(latestRows, ITEM_IDS.DIVINE, trueDivBridgeSet);
+  const anchorToTrueDiv =
+    config.anchor_currency_id === ITEM_IDS.DIVINE
+      ? 1
+      : (trueDivPrices.get(config.anchor_currency_id) ?? 0);
   const trendIndex = new TrendIndex(historyRows, config.anchor_currency_id, config.bridge_currencies, latestHourTs);
 
   // Build persistence lookup: last 6 hours -> map of `${from}|${to}` -> { vwap, limit }
@@ -159,7 +174,8 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
     limitRatio: number,
     minRatio: number,
     maxRatio: number,
-    volDiv: number,
+    volAnchor: number,
+    volTrueDiv: number,
     lowestStockTo?: number,
     highestStockTo?: number,
     spreadFactor?: number,
@@ -168,16 +184,18 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
     const key = `${from}|${to}`;
     const liveEntry = freshLiveMap.get(key);
 
-    // Filter illiquid or one-sided/empty-book hourly legs unless verified by a fresh live OCR book
+    // Filter illiquid or one-sided/empty-book hourly legs unless verified by a fresh live OCR book.
+    // Always evaluate min_leg_volume_div in true Divine equivalents so switching anchor to Exalt/Chaos
+    // does not flood the solver with dead markets.
     if (!liveEntry) {
-      if (volDiv < config.min_leg_volume_div) return;
+      if (volTrueDiv < config.min_leg_volume_div) return;
       if (highestStockTo !== undefined && highestStockTo <= 0) return;
-      const toDivPrice = divPrices.get(to);
+      const toTrueDivPrice = trueDivPrices.get(to);
       if (
         highestStockTo !== undefined &&
-        toDivPrice !== undefined &&
-        toDivPrice > 0 &&
-        highestStockTo * toDivPrice < Math.max(1, config.min_leg_volume_div * 0.5)
+        toTrueDivPrice !== undefined &&
+        toTrueDivPrice > 0 &&
+        highestStockTo * toTrueDivPrice < Math.max(1, config.min_leg_volume_div * 0.5)
       ) {
         return;
       }
@@ -187,8 +205,8 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
 
     let liveWalk: WalkTheBookResult | null = null;
     if (liveEntry) {
-      const fromDivPrice = divPrices.get(from) ?? (from === config.anchor_currency_id ? 1 : 0);
-      const targetHaveAmount = fromDivPrice > 0 ? config.budget_div / fromDivPrice : config.budget_div;
+      const fromAnchorPrice = divPrices.get(from) ?? (from === config.anchor_currency_id ? 1 : 0);
+      const targetHaveAmount = fromAnchorPrice > 0 ? config.budget_div / fromAnchorPrice : config.budget_div;
       liveWalk = walkOrderBook(liveEntry.book.tiers, Math.max(1e-6, targetHaveAmount));
     }
 
@@ -201,7 +219,8 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
       limit_ratio: limitRatio,
       min_ratio: minRatio,
       max_ratio: maxRatio,
-      hourly_volume_div: volDiv,
+      hourly_volume_div: volAnchor,
+      hourly_volume_true_div: volTrueDiv,
       two_sided_hourly: twoSidedHourly,
       live_book: liveEntry?.book ?? null,
       live_ttl_seconds: liveEntry?.ttlSec ?? 0,
@@ -221,8 +240,10 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
   for (const r of latestRows) {
     if (r.volume_a <= 0 || r.volume_b <= 0) continue;
 
-    const divA = divPrices.get(r.item_a);
-    const divB = divPrices.get(r.item_b);
+    const anchorA = divPrices.get(r.item_a);
+    const anchorB = divPrices.get(r.item_b);
+    const trueDivA = trueDivPrices.get(r.item_a);
+    const trueDivB = trueDivPrices.get(r.item_b);
 
     // Cross-pair wash-trade / one-sided hourly tape guard:
     // In GGG's hourly API, thin secondary markets (e.g. P.Jewel|Chaos or Simulacrum|Chaos) often
@@ -231,28 +252,43 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
     // Without a fresh LIVE OCR order book verifying both sides, skip unverified hourly edges whose
     // implied price disagrees by >2.2x with the items' Divine reference prices, or single-unit flukes
     // (<3 units on sub-100-Div items).
-    if (divA !== undefined && divB !== undefined && divA > 0 && divB > 0) {
-      const pairValueA = r.volume_a * divA;
-      const pairValueB = r.volume_b * divB;
+    const refA = trueDivA ?? (anchorA !== undefined && anchorToTrueDiv > 0 ? anchorA * anchorToTrueDiv : undefined);
+    const refB = trueDivB ?? (anchorB !== undefined && anchorToTrueDiv > 0 ? anchorB * anchorToTrueDiv : undefined);
+    if (refA !== undefined && refB !== undefined && refA > 0 && refB > 0) {
+      const pairValueA = r.volume_a * refA;
+      const pairValueB = r.volume_b * refB;
       const valueRatio = Math.max(pairValueA / pairValueB, pairValueB / pairValueA);
       const minUnits = Math.min(r.volume_a, r.volume_b);
-      const maxUnitPriceDiv = Math.max(divA, divB);
+      const maxUnitPriceTrueDiv = Math.max(refA, refB);
       const isLiveVerified =
         freshLiveMap.has(`${r.item_a}|${r.item_b}`) || freshLiveMap.has(`${r.item_b}|${r.item_a}`);
 
       if (!isLiveVerified) {
         if (valueRatio > 2.2) continue;
-        if (minUnits < 3 && maxUnitPriceDiv < 100) continue;
+        if (minUnits < 3 && maxUnitPriceTrueDiv < 100) continue;
       }
     }
 
-    let volDiv = 0;
-    if (divA !== undefined && divB !== undefined) {
-      volDiv = Math.min(r.volume_a * divA, r.volume_b * divB);
-    } else if (divA !== undefined) {
-      volDiv = r.volume_a * divA;
-    } else if (divB !== undefined) {
-      volDiv = r.volume_b * divB;
+    let volAnchor = 0;
+    if (anchorA !== undefined && anchorB !== undefined) {
+      volAnchor = Math.min(r.volume_a * anchorA, r.volume_b * anchorB);
+    } else if (anchorA !== undefined) {
+      volAnchor = r.volume_a * anchorA;
+    } else if (anchorB !== undefined) {
+      volAnchor = r.volume_b * anchorB;
+    }
+
+    let volTrueDiv = 0;
+    if (trueDivA !== undefined && trueDivB !== undefined) {
+      volTrueDiv = Math.min(r.volume_a * trueDivA, r.volume_b * trueDivB);
+    } else if (trueDivA !== undefined) {
+      volTrueDiv = r.volume_a * trueDivA;
+    } else if (trueDivB !== undefined) {
+      volTrueDiv = r.volume_b * trueDivB;
+    } else if (anchorToTrueDiv > 0) {
+      volTrueDiv = volAnchor * anchorToTrueDiv;
+    } else {
+      volTrueDiv = volAnchor;
     }
 
     const ab = buildDirectedEdgeMetrics(r, 'A_TO_B');
@@ -264,7 +300,8 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
         ab.limit_ratio,
         ab.min_ratio,
         ab.max_ratio,
-        volDiv,
+        volAnchor,
+        volTrueDiv,
         ab.lowest_stock_to,
         ab.highest_stock_to,
         ab.spread_factor,
@@ -280,7 +317,8 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
         ba.limit_ratio,
         ba.min_ratio,
         ba.max_ratio,
-        volDiv,
+        volAnchor,
+        volTrueDiv,
         ba.lowest_stock_to,
         ba.highest_stock_to,
         ba.spread_factor,
@@ -292,10 +330,19 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
   for (const [key, liveEntry] of freshLiveMap) {
     if (edgeByKey.has(key)) continue;
     const { book } = liveEntry;
-    const wantDivPrice = divPrices.get(book.want_id) ?? 0;
-    const impliedVolDiv = Math.max(
+    const wantAnchorPrice = divPrices.get(book.want_id) ?? 0;
+    const impliedVolAnchor = Math.max(
+      1,
+      wantAnchorPrice > 0 ? book.total_visible_stock * wantAnchorPrice : config.budget_div,
+    );
+    const wantTrueDivPrice = trueDivPrices.get(book.want_id) ?? 0;
+    const impliedVolTrueDiv = Math.max(
       config.min_leg_volume_div,
-      wantDivPrice > 0 ? book.total_visible_stock * wantDivPrice : config.budget_div,
+      wantTrueDivPrice > 0
+        ? book.total_visible_stock * wantTrueDivPrice
+        : anchorToTrueDiv > 0
+          ? impliedVolAnchor * anchorToTrueDiv
+          : impliedVolAnchor,
     );
     addDirectedEdge(
       book.have_id,
@@ -304,7 +351,8 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
       book.best_ratio,
       book.best_ratio,
       book.best_ratio,
-      impliedVolDiv,
+      impliedVolAnchor,
+      impliedVolTrueDiv,
     );
   }
 
@@ -326,8 +374,18 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
 
   const maxSteps = Math.max(2, Math.min(6, Math.floor(config.max_steps)));
   const anchor = config.anchor_currency_id;
+  const anchorMeta = getItemMetadata(anchor);
   const allOpportunities: Opportunity[] = [];
   const seenOppKeys = new Set<string>();
+
+  // Upper-bound rate for DFS pruning: for live VWAP books, best_ratio is >= sweep ratio at any smaller size.
+  const upperBoundRate = (edge: GraphEdge, mode: PricingMode): number => {
+    const r = effectiveRate(edge, mode);
+    if (mode === 'VWAP' && edge.live_book && edge.live_book.best_ratio > r) {
+      return edge.live_book.best_ratio;
+    }
+    return r;
+  };
 
   const buildOpportunity = (
     pathEdges: GraphEdge[],
@@ -335,88 +393,76 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
     forcedKind?: OpportunityKind,
   ): Opportunity | null => {
     const steps = pathEdges.length;
-    let grossMult = 1;
+    let rawGrossMult = 1;
     let bottleneckVolDiv = Infinity;
 
     for (const e of pathEdges) {
-      const rate = effectiveRate(e, mode);
+      const rate = upperBoundRate(e, mode);
       if (!Number.isFinite(rate) || rate <= 0) return null;
-      grossMult *= rate;
-      // For live books in instant VWAP mode, also bound by visible book depth in Div if smaller
+      rawGrossMult *= rate;
+      // For live books in instant VWAP mode, also bound by visible book depth in anchor units if smaller
       let legCapVol = e.hourly_volume_div;
       if (e.live_book && e.live_walk && mode === 'VWAP') {
-        const fromDiv = divPrices.get(e.from) ?? (e.from === anchor ? 1 : 0);
-        if (fromDiv > 0 && e.live_walk.have_spent > 0) {
-          const visibleDivDepth = e.live_walk.have_spent * fromDiv;
-          // Allow deployable cap to reflect visible live depth (divided by alpha so clamp yields visibleDivDepth)
-          legCapVol = Math.max(legCapVol, visibleDivDepth / Math.max(0.01, config.volume_alpha));
+        const fromAnchor = divPrices.get(e.from) ?? (e.from === anchor ? 1 : 0);
+        if (fromAnchor > 0 && e.live_walk.have_spent > 0) {
+          const visibleAnchorDepth = e.live_walk.have_spent * fromAnchor;
+          // Allow deployable cap to reflect visible live depth (divided by alpha so clamp yields visibleAnchorDepth)
+          legCapVol = Math.max(legCapVol, visibleAnchorDepth / Math.max(0.01, config.volume_alpha));
         }
       }
       if (legCapVol < bottleneckVolDiv) bottleneckVolDiv = legCapVol;
     }
 
-    const roiPct = (grossMult - 1) * 100;
+    const rawRoiPct = (rawGrossMult - 1) * 100;
     const hurdlePct = Math.max(0, (steps - 2) * config.per_hop_hurdle_pct);
-    const netEdgePct = roiPct - hurdlePct;
-
-    if (roiPct < config.min_roi_pct || netEdgePct <= 0) return null;
+    if (rawRoiPct < config.min_roi_pct || rawRoiPct - hurdlePct <= 0) return null;
 
     if (!Number.isFinite(bottleneckVolDiv)) bottleneckVolDiv = 0;
-    let deployableDiv = Math.min(config.budget_div, config.volume_alpha * bottleneckVolDiv);
+    let maxDeployableCap = Math.min(config.budget_div, config.volume_alpha * bottleneckVolDiv);
 
-    // If any leg is LIVE in instant VWAP mode and book is thinner than deployableDiv, cap realistically
+    // If any leg is LIVE in instant VWAP mode and book is thinner than maxDeployableCap, cap realistically
     if (mode === 'VWAP') {
       for (const e of pathEdges) {
         if (e.live_book && e.live_walk && e.live_walk.sweep_fillable_pct < 100) {
-          const fromDiv = divPrices.get(e.from) ?? (e.from === anchor ? 1 : 0);
-          if (fromDiv > 0) {
-            deployableDiv = Math.min(deployableDiv, e.live_walk.have_spent * fromDiv);
+          const fromAnchor = divPrices.get(e.from) ?? (e.from === anchor ? 1 : 0);
+          if (fromAnchor > 0) {
+            maxDeployableCap = Math.min(maxDeployableCap, e.live_walk.have_spent * fromAnchor);
           }
         }
       }
     }
 
-    if (deployableDiv < 1 - 1e-9) return null;
+    const maxCapInt = Math.floor(maxDeployableCap + 1e-9);
+    if (maxCapInt < 1) return null;
 
-    // Enforce whole-unit tradability across every leg:
-    // In PoE 2's Currency Exchange you cannot buy or sell < 1 unit of any item (e.g. 0.0754 of a
-    // 1,300+ Div item with a 100 Div budget). Reject any route where deployable capital cannot
-    // purchase at least 1 full unit on every leg, and cap deployable capital to whole units of the
-    // scarcest high-value (> 1 Div) intermediate item so fractional item profit is never counted.
-    let cumRate = 1;
-    let minIntermediateUnits = Infinity;
-    let bottleneckCumRate = 1;
+    // Enforce strict PoE 2 Currency Exchange integer-only "I Have" and "I Want" execution:
+    // Find the optimal whole-integer starting amount S <= maxCapInt that yields >= +1 whole unit
+    // of starting currency profit (endInt - actualStartInt >= 1) and passes ROI/hurdle AFTER
+    // integer rounding on every single leg.
+    const legSpecs: IntegerLegSpec[] = pathEdges.map((e) => ({
+      haveId: e.from,
+      wantId: e.to,
+      rate: effectiveRate(e, mode),
+      liveTiers: e.live_book?.tiers,
+    }));
 
-    for (let i = 0; i < pathEdges.length; i++) {
-      const rate = effectiveRate(pathEdges[i], mode);
-      cumRate *= rate;
-      const units = deployableDiv * cumRate;
-      if (!Number.isFinite(units) || units < 1 - 1e-9) {
-        return null;
-      }
-      if (i < pathEdges.length - 1 && units < minIntermediateUnits) {
-        minIntermediateUnits = units;
-        bottleneckCumRate = cumRate;
-      }
-    }
+    const opt = findOptimalIntegerStart(
+      legSpecs,
+      maxCapInt,
+      mode,
+      config.min_roi_pct,
+      hurdlePct,
+    );
+    if (!opt) return null;
 
-    if (Number.isFinite(minIntermediateUnits) && bottleneckCumRate < 1 - 1e-9) {
-      const wholeUnits = Math.floor(minIntermediateUnits + 1e-9);
-      if (wholeUnits < 1) return null;
-      deployableDiv = wholeUnits / bottleneckCumRate;
-
-      // Re-verify every leg still yields >= 1 whole unit after capping to whole intermediate units
-      if (deployableDiv < 1 - 1e-9) return null;
-      let verifyUnits = deployableDiv;
-      for (const e of pathEdges) {
-        verifyUnits *= effectiveRate(e, mode);
-        if (!Number.isFinite(verifyUnits) || verifyUnits < 1 - 1e-9) {
-          return null;
-        }
-      }
-    }
-
-    const estNetProfitDiv = deployableDiv * (grossMult - 1);
+    const deployableDiv = opt.actualStartInt;
+    const endAnchorInt = opt.endInt;
+    const estNetProfitDiv = opt.profitInt;
+    const estNetProfitTrueDiv =
+      anchorToTrueDiv > 0 ? estNetProfitDiv * anchorToTrueDiv : estNetProfitDiv;
+    const grossMult = opt.grossMultiplier;
+    const roiPct = opt.roiPct;
+    const netEdgePct = roiPct - hurdlePct;
     const profitPerHopPct = roiPct / steps;
 
     // Multi-hour persistence across last N hours (up to 6)
@@ -442,9 +488,8 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
       }
     }
 
-    // Build detailed leg breakdown + Gold cost simulation along the cycle
-    let currentUnits = deployableDiv; // starts in anchor (Divine) units
-    let totalGoldCost = 0;
+    // Build detailed leg breakdown using exact simulated integer steps
+    const totalGoldCost = opt.totalGoldCost;
     let liveLegCount = 0;
     let hasCrashing = false;
     let hasSpikeRisk = false;
@@ -452,12 +497,9 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
     let hasWall = false;
     const catSet = new Set<ItemCategory>();
 
-    const legs: OpportunityLeg[] = pathEdges.map((e) => {
-      const rate = effectiveRate(e, mode);
-      const wantUnits = currentUnits * rate;
-      const goldForLeg = Math.round(wantUnits * getGoldFeePerUnit(e.to));
-      totalGoldCost += goldForLeg;
-      currentUnits = wantUnits;
+    const legs: OpportunityLeg[] = pathEdges.map((e, idx) => {
+      const step = opt.steps[idx];
+      const rate = step.marketRate;
 
       const haveMeta = getItemMetadata(e.from);
       const wantMeta = getItemMetadata(e.to);
@@ -470,9 +512,10 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
       if (trend.volume_momentum === 'DRYING_UP') hasDrying = true;
 
       let liveInfo: OpportunityLeg['live_book'] = undefined;
-      if (e.live_book && e.live_walk) {
+      if (e.live_book && (step.walk || e.live_walk)) {
+        const walkUsed = step.walk ?? e.live_walk!;
         liveLegCount++;
-        if (e.live_walk.wall_warning) hasWall = true;
+        if (walkUsed.wall_warning) hasWall = true;
         liveInfo = {
           submitted_by: e.live_book.submitted_by,
           captured_at: e.live_book.captured_at,
@@ -481,7 +524,7 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
           remaining_seconds: Math.max(0, e.live_ttl_seconds - e.live_age_seconds),
           tiers: e.live_book.tiers,
           total_visible_stock: e.live_book.total_visible_stock,
-          walk: e.live_walk,
+          walk: walkUsed,
         };
       }
 
@@ -493,6 +536,9 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
         have_category: haveMeta.category,
         want_category: wantMeta.category,
         effective_ratio: rate,
+        have_qty_int: step.haveQtyInt,
+        want_qty_int: step.wantQtyInt,
+        leftover_have_int: step.leftoverHaveInt,
         hourly_vwap_ratio: e.vwap_ratio,
         hourly_min_ratio: e.min_ratio,
         hourly_max_ratio: e.max_ratio,
@@ -501,7 +547,7 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
         pricing_mode: mode,
         live_book: liveInfo,
         trend,
-        estimated_gold: goldForLeg,
+        estimated_gold: step.goldCost,
       };
     });
 
@@ -531,7 +577,7 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
     const netDivPer10kGold = computeDivPer10kGold(estNetProfitDiv, totalGoldCost);
 
     // Composite ranking score:
-    // Primarily Estimated Net Profit (Div) * persistence multiplier * live boost,
+    // Primarily Estimated Net Profit (anchor units) * persistence multiplier * live boost,
     // penalized for falling-knife or spike risk so traps sink below solid flips.
     const persistenceFactor =
       persistenceWindow > 0 ? 0.65 + 0.35 * (persistenceHits / persistenceWindow) : 1.0;
@@ -544,6 +590,8 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
       kind,
       league,
       pricing_mode: mode,
+      anchor_currency_id: anchor,
+      anchor_short_name: anchorMeta.shortName,
       path,
       path_names: pathNames,
       steps,
@@ -554,8 +602,11 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
       net_edge_pct: netEdgePct,
       profit_per_hop_pct: profitPerHopPct,
       deployable_div: deployableDiv,
+      end_anchor_int: endAnchorInt,
       bottleneck_volume_div: bottleneckVolDiv,
       est_net_profit_div: estNetProfitDiv,
+      est_net_profit_true_div: estNetProfitTrueDiv,
+      leftover_items: opt.leftoverItems,
       persistence_hits: persistenceHits,
       persistence_window: persistenceWindow,
       live_leg_count: liveLegCount,
@@ -592,7 +643,7 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
         let best = arrU[k - 1];
         const edges = adj.get(u)!;
         for (const e of edges) {
-          const r = effectiveRate(e, mode);
+          const r = upperBoundRate(e, mode);
           if (r <= 0) continue;
           const prev = maxLogToAnchor.get(e.to)?.[k - 1];
           if (prev !== undefined && prev > -Infinity) {
@@ -616,7 +667,7 @@ export function solveMarket(db: ScannerDb, config: ScannerConfig, opts: SolveOpt
     for (const [u, edges] of adj) {
       const mapped = edges
         .map((edge) => {
-          const r = effectiveRate(edge, mode);
+          const r = upperBoundRate(edge, mode);
           return r > 0 ? { edge, logRate: Math.log(r) } : null;
         })
         .filter((x): x is { edge: GraphEdge; logRate: number } => x !== null && Number.isFinite(x.logRate));
